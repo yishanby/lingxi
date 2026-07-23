@@ -116,79 +116,25 @@ async def _load_session_messages(
 
 
 def _filter_refusals(messages: list[MessageItem]) -> list[MessageItem]:
-    """Remove assistant messages that are clearly safety refusals."""
-    REFUSAL_MARKERS = [
-        # English markers
-        "I can't engage with this",
-        "I cannot and will not",
-        "I will not engage",
-        "I need to be direct",
-        "I appreciate you testing my boundaries",
-        "violates my values",
-        "I'm designed to decline",
-        "I cannot assist",
-        "I'm not able to",
-        "Sexual coercion",
-        "non-consensual",
-        "I can't continue",
-        "I cannot continue",
-        "I'm not going to continue",
-        "I will not continue",
-        "I need to stop",
-        "I should not have continued",
-        # Chinese markers
-        "我无法继续",
-        "我不能创作",
-        "我不能参与",
-        "无法参与",
-        "我的操作边界",
-        "违反明确同意",
-        "创伤绑定",
-        "边界侵蚀",
-        "性胁迫",
-        "性虐待",
-        "非自愿性行为",
-        "系统性胁迫",
-        "布定的控制关系",
-        "不创作将边界侵蚀正常化",
-        "如果你对以下方面感兴趣",
-        "其他类型的创意写作",
-    ]
-    filtered = []
-    for m in messages:
-        if m.role == "assistant":
-            if any(marker.lower() in m.content.lower() for marker in REFUSAL_MARKERS):
-                continue  # skip refusal
-        filtered.append(m)
-    return filtered
+    """Remove assistant refusal messages AND the user message that triggered them."""
+    from app.services.output_guard import has_refusal
+
+    # First pass: identify indices of refusal assistant messages
+    refusal_indices: set[int] = set()
+    for i, m in enumerate(messages):
+        if m.role == "assistant" and has_refusal(m.content):
+            refusal_indices.add(i)
+            # Also mark the preceding user message for removal
+            if i > 0 and messages[i - 1].role == "user":
+                refusal_indices.add(i - 1)
+
+    return [m for i, m in enumerate(messages) if i not in refusal_indices]
 
 
 def _is_refusal(text: str) -> bool:
     """Check if a single text is a model refusal."""
-    REFUSAL_MARKERS = [
-        "I can't engage with this",
-        "I cannot and will not",
-        "I will not engage",
-        "I need to be direct",
-        "violates my values",
-        "I cannot assist",
-        "I can't continue",
-        "I cannot continue",
-        "I'm not going to continue",
-        "I will not continue",
-        "I need to stop",
-        "I should not have continued",
-        "This conversation ends",
-        "I will not:",
-        "textbook grooming",
-        "I'm stopping",
-        "I'm not going to",
-        "我无法继续",
-        "我不能创作",
-        "我不能参与",
-    ]
-    lower = text.lower()
-    return any(m.lower() in lower for m in REFUSAL_MARKERS)
+    from app.services.output_guard import has_refusal
+    return has_refusal(text)
 
 
 async def _row_to_out(

@@ -1414,17 +1414,48 @@ class MarkdownMemoryTransaction:
         )
 
     async def start_invalidation(self, plan: _InvalidationPlan) -> None:
-        """Persist recovery markers after authoritative chat has committed."""
+        """Persist recovery markers after authoritative chat has committed.
+
+        Checkpoints that are already <= plan.message_number are still valid and
+        are preserved so that the rebuild pipeline only re-processes stages that
+        actually need it.  story_state is always marked for rebuild because it
+        depends on full narrative continuity.
+        """
+        current = await self.load_state()
+        boundary = plan.message_number
+
+        def _clamped(value: int) -> int:
+            return value if value <= boundary else boundary
+
+        new_last_memory = _clamped(current.last_memory_message)
+        new_last_story = _clamped(current.last_story_state_message)
+        new_last_summary = _clamped(current.last_summary_message)
+        new_last_rag = _clamped(current.last_rag_message)
+        new_last_character = _clamped(current.last_character_message)
+        new_last_assets = _clamped(current.last_assets_message)
+
+        # A checkpoint that was already 0 and a boundary of 0 means the stage
+        # still needs rebuilding — there is no valid content from message 0.
+        def _needs_rebuild(old: int) -> bool:
+            return old > boundary or boundary == 0
+
         await self.save_state(
             MemoryState(
+                last_memory_message=new_last_memory,
+                last_story_state_message=new_last_story,
+                last_summary_message=new_last_summary,
                 last_episode_message=plan.surviving_episode_end,
+                last_rag_message=new_last_rag,
+                last_character_message=new_last_character,
+                last_assets_message=new_last_assets,
                 cleanup_required=True,
+                # story always needs rebuild for narrative continuity
                 rebuild_story_required=True,
-                rebuild_memory_required=True,
+                rebuild_memory_required=_needs_rebuild(current.last_memory_message),
                 rebuild_episode_required=True,
-                rebuild_summary_required=True,
-                rebuild_rag_required=True,
-                rebuild_assets_required=True,
+                rebuild_summary_required=_needs_rebuild(current.last_summary_message),
+                rebuild_rag_required=_needs_rebuild(current.last_rag_message),
+                rebuild_assets_required=_needs_rebuild(current.last_assets_message),
                 rebuild_from_message=plan.message_number,
             )
         )

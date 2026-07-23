@@ -547,39 +547,142 @@ async def rebuild_memory_and_profiles(
     store: MarkdownMemoryStore,
     source: ChatSourceIdentity,
 ) -> StageUpdateResult:
-    """Replace memory and the complete profile set from authoritative chat only."""
-    conversation_text = "\n".join(
-        f"{message.get('role', 'user')}: {message.get('content', '')}"
-        for message in all_messages
-    )
-    prompt = (
-        f"## Full Authoritative Conversation\n{conversation_text}\n\n"
-        "Produce a complete replacement memory document, then the exact complete "
-        "character profile set after ===CHARACTERS===. Use NO_CHANGE after the "
-        "marker only when the complete profile set is empty."
-    )
-    extraction = (await chat_completion(
-        provider=backend_config["provider"],
-        api_key=backend_config["api_key"],
-        model=backend_config["model"],
-        base_url=backend_config["base_url"],
-        messages=[
-            {"role": "system", "content": EXTRACTION_FULL_SYSTEM_PROMPT},
-            {"role": "user", "content": prompt},
-        ],
-        params=backend_config.get("params", {}),
-    ))["content"]
-    if _contains_refusal(extraction):
-        raise MemoryRefusalError("memory output contained refusal content")
-    marker = "===CHARACTERS==="
-    if extraction.count(marker) != 1:
-        raise ValueError("full memory rebuild output is missing its profile boundary")
-    memory_part, profiles_part = (
-        part.strip() for part in extraction.split(marker, 1)
-    )
-    if not memory_part or not re.search(r"^#\s+", memory_part, re.MULTILINE):
-        raise ValueError("full memory rebuild output is not a complete document")
+    """Replace memory and the complete profile set from authoritative chat only.
 
+    For large histories (> 80 messages) the conversation is split into chunks of
+    ~40 messages.  The first chunk is processed with a full-extraction prompt and
+    produces the initial memory + profiles.  Each subsequent chunk is processed
+    incrementally using the same prompt as extract_memory_and_characters, which
+    merges new information into the accumulated result.
+    """
+    _CHUNK_THRESHOLD = 80
+    _CHUNK_SIZE = 40
+
+    if len(all_messages) <= _CHUNK_THRESHOLD:
+        # ── original single-shot path ────────────────────────────────────────
+        conversation_text = "\n".join(
+            f"{message.get('role', 'user')}: {message.get('content', '')}"
+            for message in all_messages
+        )
+        prompt = (
+            f"## Full Authoritative Conversation\n{conversation_text}\n\n"
+            "Produce a complete replacement memory document, then the exact complete "
+            "character profile set after ===CHARACTERS===. Use NO_CHANGE after the "
+            "marker only when the complete profile set is empty."
+        )
+        extraction = (await chat_completion(
+            provider=backend_config["provider"],
+            api_key=backend_config["api_key"],
+            model=backend_config["model"],
+            base_url=backend_config["base_url"],
+            messages=[
+                {"role": "system", "content": EXTRACTION_FULL_SYSTEM_PROMPT},
+                {"role": "user", "content": prompt},
+            ],
+            params=backend_config.get("params", {}),
+        ))["content"]
+        if _contains_refusal(extraction):
+            raise MemoryRefusalError("memory output contained refusal content")
+        marker = "===CHARACTERS==="
+        if extraction.count(marker) != 1:
+            raise ValueError("full memory rebuild output is missing its profile boundary")
+        memory_part, profiles_part = (
+            part.strip() for part in extraction.split(marker, 1)
+        )
+        if not memory_part or not re.search(r"^#\s+", memory_part, re.MULTILINE):
+            raise ValueError("full memory rebuild output is not a complete document")
+    else:
+        # ── chunked path ─────────────────────────────────────────────────────
+        chunks = [
+            all_messages[i : i + _CHUNK_SIZE]
+            for i in range(0, len(all_messages), _CHUNK_SIZE)
+        ]
+        logger.info(
+            "rebuild_memory_and_profiles: session %s — %d messages split into %d chunks",
+            session_id,
+            len(all_messages),
+            len(chunks),
+        )
+
+        # First chunk: full extraction from scratch
+        first_text = "\n".join(
+            f"{m.get('role', 'user')}: {m.get('content', '')}"
+            for m in chunks[0]
+        )
+        first_prompt = (
+            f"## Full Authoritative Conversation\n{first_text}\n\n"
+            "Produce a complete replacement memory document, then the exact complete "
+            "character profile set after ===CHARACTERS===. Use NO_CHANGE after the "
+            "marker only when the complete profile set is empty."
+        )
+        first_extraction = (await chat_completion(
+            provider=backend_config["provider"],
+            api_key=backend_config["api_key"],
+            model=backend_config["model"],
+            base_url=backend_config["base_url"],
+            messages=[
+                {"role": "system", "content": EXTRACTION_FULL_SYSTEM_PROMPT},
+                {"role": "user", "content": first_prompt},
+            ],
+            params=backend_config.get("params", {}),
+        ))["content"]
+        if _contains_refusal(first_extraction):
+            raise MemoryRefusalError("memory output contained refusal content")
+        marker = "===CHARACTERS==="
+        if first_extraction.count(marker) != 1:
+            raise ValueError("full memory rebuild output is missing its profile boundary (chunk 1)")
+        acc_memory, acc_profiles_raw = (
+            part.strip() for part in first_extraction.split(marker, 1)
+        )
+        if not acc_memory or not re.search(r"^#\s+", acc_memory, re.MULTILINE):
+            raise ValueError("full memory rebuild output is not a complete document (chunk 1)")
+
+        # Subsequent chunks: incremental update
+        for chunk_idx, chunk in enumerate(chunks[1:], start=2):
+            chunk_text = "\n".join(
+                f"{m.get('role', 'user')}: {m.get('content', '')}"
+                for m in chunk
+            )
+            existing_characters = ""
+            if acc_profiles_raw and acc_profiles_raw != "NO_CHANGE":
+                existing_characters = acc_profiles_raw
+
+            user_prompt = (
+                f"## Existing Memory\n{acc_memory}\n\n"
+                f"## Existing Character Profiles\n{existing_characters or '(无记录)'}\n\n"
+                f"## Recent Conversation\n{chunk_text}\n\n"
+                "Produce the updated memory and character profiles as described."
+            )
+            chunk_extraction = (await chat_completion(
+                provider=backend_config["provider"],
+                api_key=backend_config["api_key"],
+                model=backend_config["model"],
+                base_url=backend_config["base_url"],
+                messages=[
+                    {"role": "system", "content": EXTRACTION_SYSTEM_PROMPT},
+                    {"role": "user", "content": user_prompt},
+                ],
+                params=backend_config.get("params", {}),
+            ))["content"]
+            if _contains_refusal(chunk_extraction):
+                raise MemoryRefusalError("memory output contained refusal content")
+            if marker in chunk_extraction:
+                acc_memory, acc_profiles_raw = (
+                    part.strip() for part in chunk_extraction.split(marker, 1)
+                )
+            else:
+                acc_memory = chunk_extraction.strip()
+            logger.info(
+                "rebuild_memory_and_profiles: session %s chunk %d/%d done",
+                session_id,
+                chunk_idx,
+                len(chunks),
+            )
+
+        memory_part = acc_memory
+        profiles_part = acc_profiles_raw if acc_profiles_raw else "NO_CHANGE"
+
+    # ── shared profile parsing & persistence ─────────────────────────────────
     desired_profiles: dict[str, str] = {}
     if profiles_part != "NO_CHANGE":
         for raw_block in re.split(r"\n---\n", profiles_part):

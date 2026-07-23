@@ -2105,18 +2105,17 @@ async def test_truncate_chat_invalidates_every_derived_checkpoint_and_keeps_memo
     state = await store.load_state(1)
     assert state.rebuild_required
     assert not state.cleanup_required
-    assert all(
-        getattr(state, field_name) == 0
-        for field_name in (
-            "last_memory_message",
-            "last_story_state_message",
-            "last_summary_message",
-            "last_episode_message",
-            "last_rag_message",
-            "last_character_message",
-            "last_assets_message",
-        )
-    )
+    # Checkpoints are preserved at min(old, boundary=18) so the pipeline only
+    # re-processes stages that were actually affected. The episode checkpoint is
+    # special: it is set to the surviving episode end (0, since the only episode
+    # covered messages 1-20 which straddles the boundary).
+    assert state.last_episode_message == 0
+    assert state.last_memory_message == 18
+    assert state.last_story_state_message == 18
+    assert state.last_summary_message == 18
+    assert state.last_rag_message == 18
+    assert state.last_character_message == 18
+    assert state.last_assets_message == 18
     assert await store.read_text(1, "memory.md") == "long-term memory must survive"
     assert await store.read_text(1, "story_state.md") == ""
     assert await store.read_text(1, "summary.md") == ""
@@ -2169,7 +2168,7 @@ async def test_truncate_keeps_immutable_episode_prefix_and_valid_summary_checkpo
     assert await store.read_text(1, "episodes/episode-000001.md") == first
     assert not (tmp_path / "1" / "episodes" / "episode-000002.md").exists()
     assert state.last_episode_message == 20
-    assert state.last_summary_message == 0
+    assert state.last_summary_message == 38
     assert MemoryTaskManager._has_pending(38, state)
 
 
