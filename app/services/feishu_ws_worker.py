@@ -195,6 +195,60 @@ def get_character_avatar_key(name: str) -> str | None:
     return get_image_key(name, upload_feishu_image)
 
 
+_AVATAR_MAX = 4
+
+
+def find_characters_in_text(session_id: int, text: str) -> list[str]:
+    """Names of known characters mentioned in the reply, in order of appearance.
+
+    Longer names win over shorter ones so a nickname contained in a full name
+    doesn't double-count (e.g. 小S vs 小S·徐熙娣).
+    """
+    from pathlib import Path
+
+    d = Path(f"data/memory/{session_id}/characters")
+    if not d.is_dir() or not text:
+        return []
+
+    names = sorted(
+        (p.stem for p in d.glob("*.md") if p.stem),
+        key=len,
+        reverse=True,
+    )
+
+    found: list[tuple[int, str]] = []
+    claimed: list[tuple[int, int]] = []
+    for name in names:
+        pos = text.find(name)
+        if pos < 0:
+            continue
+        end = pos + len(name)
+        # skip if this span sits inside an already-matched (longer) name
+        if any(pos >= s and end <= e for s, e in claimed):
+            continue
+        claimed.append((pos, end))
+        found.append((pos, name))
+
+    found.sort()
+    return [n for _, n in found[:_AVATAR_MAX]]
+
+
+def render_avatar_markdown(session_id: int, text: str) -> str:
+    """Markdown row of avatars for characters appearing in the reply."""
+    names = find_characters_in_text(session_id, text)
+    if not names:
+        return ""
+
+    parts = []
+    for n in names:
+        key = get_character_avatar_key(n)
+        if key:
+            parts.append(f"![{n}]({key})")
+    if not parts:
+        return ""
+    return " ".join(parts) + "\n" + " · ".join(names)
+
+
 # ── Streaming Card (CardKit) ────────────────────────────────────────────────
 
 _CARDKIT_BASE = "https://open.feishu.cn/open-apis/cardkit/v1/cards"
@@ -208,22 +262,9 @@ def create_streaming_card(chat_id: str, char_name: str) -> tuple[str, str] | Non
     try:
         token = get_tenant_access_token()
 
-        body_elements = []
-        # Optional avatar row (per-chat toggle; must never block the reply)
-        try:
-            from app.services.avatar import avatar_card_element, is_enabled
-
-            if is_enabled(chat_id):
-                img_key = get_character_avatar_key(char_name)
-                if img_key:
-                    body_elements.append(avatar_card_element(img_key, char_name))
-                    body_elements.append({"tag": "hr"})
-        except Exception:
-            logger.warning("avatar row skipped", exc_info=True)
-
-        body_elements.append(
+        body_elements = [
             {"tag": "markdown", "content": "┃", "element_id": "content"}
-        )
+        ]
 
         card_json = {
             "schema": "2.0",
@@ -402,7 +443,9 @@ def _async_card_updater(card_id: str):
     return enqueue_update, enqueue_final, worker_thread
 
 
-def _stream_llm_to_card(session_id: int, user_text: str, card_id: str) -> str:
+def _stream_llm_to_card(
+    session_id: int, user_text: str, card_id: str, chat_id: str = ""
+) -> str:
     """Call the streaming endpoint and update the card as chunks arrive.
 
     Card updates run in a background thread. When the Feishu API is slow,
@@ -447,8 +490,22 @@ def _stream_llm_to_card(session_id: int, user_text: str, card_id: str) -> str:
         logger.exception("_stream_llm_to_card failed")
 
     logger.info(f"Stream done: {len(full_text)} chars, closing card")
+
+    # Avatars for characters that actually appear in the reply (toggle-gated;
+    # must never block or corrupt the reply itself)
+    final_text = _strip_code_blocks(full_text)
+    try:
+        from app.services.avatar import is_enabled
+
+        if full_text and chat_id and is_enabled(chat_id):
+            row = render_avatar_markdown(session_id, full_text)
+            if row:
+                final_text = f"{final_text}\n\n---\n{row}"
+    except Exception:
+        logger.warning("avatar row skipped", exc_info=True)
+
     # Final close (waits for at most one in-flight update then closes)
-    enqueue_final(_strip_code_blocks(full_text))
+    enqueue_final(final_text)
     worker_thread.join(timeout=10)
     return full_text
 
@@ -647,7 +704,7 @@ def _handle_message(chat_id: str, sender_id: str, text: str) -> None:
         card_info = create_streaming_card(chat_id, char_name)
         if card_info:
             card_id, message_id = card_info
-            reply_text = _stream_llm_to_card(session["id"], text, card_id)
+            reply_text = _stream_llm_to_card(session["id"], text, card_id, chat_id)
             if reply_text:
                 logger.info(f"Streamed reply from {char_name} in {chat_id} ({len(reply_text)} chars)")
                 _check_memory_size_hint(chat_id, session["id"])
