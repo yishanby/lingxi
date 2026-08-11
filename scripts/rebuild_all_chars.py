@@ -34,7 +34,7 @@ async def main():
     for name in base_names:
         try:
             profile = await asyncio.wait_for(
-                rebuild_character_from_history(9, name), timeout=120
+                rebuild_character_from_history(9, name), timeout=600
             )
             await save_character_profile(9, name, profile)
             done += 1

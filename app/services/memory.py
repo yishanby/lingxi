@@ -424,7 +424,14 @@ async def extract_memory_and_characters(
             if store is not None
             else await list_character_names(session_id)
         )
-        existing_characters = ""
+        conversation_text = "\n".join(
+            f"{m.get('role', 'user')}: {m.get('content', '')}"
+            for m in recent_messages
+        )
+
+        # Only include character profiles mentioned in recent conversation
+        # First load all profiles for relationship expansion
+        all_profiles: dict[str, str] = {}
         for name in names:
             p = (
                 await active_store.read_text(session_id, f"characters/{name}.md")
@@ -432,12 +439,18 @@ async def extract_memory_and_characters(
                 else await load_character_profile(session_id, name)
             )
             if p:
-                existing_characters += f"\n\n---\n{p}"
+                all_profiles[name] = p
 
-        conversation_text = "\n".join(
-            f"{m.get('role', 'user')}: {m.get('content', '')}"
-            for m in recent_messages
+        mentioned = find_mentioned_characters(
+            names, conversation_text, character_profiles=all_profiles
         )
+        logger.info(
+            f"Character filter: {len(mentioned)}/{len(names)} mentioned in recent messages"
+        )
+        existing_characters = ""
+        for name in mentioned:
+            if name in all_profiles:
+                existing_characters += f"\n\n---\n{all_profiles[name]}"
 
         user_prompt = (
             f"## Existing Memory\n{existing_memory}\n\n"
@@ -499,15 +512,19 @@ async def extract_memory_and_characters(
                 if match:
                     char_name = match.group(1).strip()
                     char_name = normalize_character_name(char_name)
-                    if store is not None:
-                        active_store.character_path(session_id, char_name)
-                        await active_store.write_text(
-                            session_id,
-                            f"characters/{char_name}.md",
-                            block,
-                        )
-                    else:
-                        await save_character_profile(session_id, char_name, block)
+                    try:
+                        if store is not None:
+                            active_store.character_path(session_id, char_name)
+                            await active_store.write_text(
+                                session_id,
+                                f"characters/{char_name}.md",
+                                block,
+                            )
+                        else:
+                            await save_character_profile(session_id, char_name, block)
+                    except ValueError:
+                        logger.warning(f"Skipping unsafe character name: {char_name!r}")
+                        continue
                     updated_count += 1
                     logger.info(f"Character profile updated: {char_name} (session {session_id})")
             if updated_count:
@@ -693,7 +710,11 @@ async def rebuild_memory_and_profiles(
             name = normalize_character_name(match.group(1).strip())
             if name in desired_profiles:
                 raise ValueError("full profile rebuild contains duplicate names")
-            store.character_path(session_id, name)
+            try:
+                store.character_path(session_id, name)
+            except ValueError:
+                logger.warning(f"Skipping unsafe character name in rebuild: {name!r}")
+                continue
             desired_profiles[name] = block + "\n"
 
     try:
@@ -1016,7 +1037,10 @@ async def list_character_names(session_id: int) -> list[str]:
         return []
     names: list[str] = []
     for path in d.glob("*.md"):
-        md_store.file_path(session_id, f"characters/{path.name}")
+        try:
+            md_store.file_path(session_id, f"characters/{path.name}")
+        except (ValueError, OSError):
+            continue
         names.append(path.stem)
     return names
 
@@ -1037,16 +1061,45 @@ def find_mentioned_characters(
     character_names: list[str],
     user_message: str,
     recent_messages: list[dict[str, str]] | None = None,
+    *,
+    character_profiles: dict[str, str] | None = None,
+    max_related: int = 15,
 ) -> list[str]:
     """Find which characters are mentioned in user message + recent messages.
 
     Searches a wider window (last 10 messages) to catch actively involved characters,
-    not just those explicitly named in the current turn."""
+    not just those explicitly named in the current turn.
+
+    If *character_profiles* is provided (name→profile text), performs one-hop
+    relationship expansion: characters referenced inside the profiles of
+    directly-mentioned characters are also included, up to *max_related* total."""
     text = user_message
     if recent_messages:
         for m in recent_messages[-10:]:  # wider window for active character detection
             text += " " + (m.get("content", "") if isinstance(m, dict) else str(m))
-    return [name for name in character_names if name in text]
+    direct = [name for name in character_names if name in text]
+
+    if not character_profiles or not direct:
+        return direct
+
+    # One-hop expansion: scan profiles of directly-mentioned characters
+    # for references to other known character names.
+    related: set[str] = set()
+    for name in direct:
+        profile_text = character_profiles.get(name, "")
+        if not profile_text:
+            continue
+        for other in character_names:
+            if other != name and other not in direct and other in profile_text:
+                related.add(other)
+
+    # Cap total to avoid bloat
+    result = list(direct)
+    for r in sorted(related):
+        if len(result) >= max_related:
+            break
+        result.append(r)
+    return result
 
 
 async def load_mentioned_character_profiles(
@@ -1058,18 +1111,35 @@ async def load_mentioned_character_profiles(
 
     Searches user message + recent 10 messages for character names.
     Only loads profiles for characters actually mentioned (progressive disclosure).
+    Performs one-hop relationship expansion using character profile content.
     """
     names = await list_character_names(session_id)
     if not names:
         return ""
-    mentioned = find_mentioned_characters(names, user_message, recent_messages)
+
+    # First pass: find directly mentioned characters
+    direct = find_mentioned_characters(names, user_message, recent_messages)
+    if not direct:
+        return ""
+
+    # Load profiles for direct mentions
+    all_profiles: dict[str, str] = {}
+    for name in names:
+        try:
+            profile = await load_character_profile(session_id, name)
+        except ValueError:
+            continue
+        if profile:
+            all_profiles[name] = profile
+
+    # Second pass: expand with related characters
+    mentioned = find_mentioned_characters(
+        names, user_message, recent_messages,
+        character_profiles=all_profiles,
+    )
     if not mentioned:
         return ""
-    profiles = []
-    for name in mentioned:
-        profile = await load_character_profile(session_id, name)
-        if profile:
-            profiles.append(profile)
+    profiles = [all_profiles[n] for n in mentioned if n in all_profiles]
     return "\n\n---\n".join(profiles)
 
 
@@ -1086,7 +1156,10 @@ async def update_character_profiles(
         names = await list_character_names(session_id)
         existing = ""
         for name in names:
-            p = await load_character_profile(session_id, name)
+            try:
+                p = await load_character_profile(session_id, name)
+            except ValueError:
+                continue
             if p:
                 existing += f"\n\n---\n{p}"
 

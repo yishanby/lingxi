@@ -229,9 +229,11 @@ class ChatService:
                 return
             except Exception as exc:
                 logger.warning(
-                    "Chat context preparation failed for session %s (%s)",
+                    "Chat context preparation failed for session %s (%s): %s",
                     request.session_id,
                     type(exc).__name__,
+                    exc,
+                    exc_info=True,
                 )
                 yield StreamEvent(error=SAFE_STREAM_ERROR)
                 return
@@ -278,6 +280,11 @@ class ChatService:
                                 continue
                             classification = classify_refusal_opening(buffer)
                             if classification is RefusalOpeningState.REFUSAL:
+                                logger.warning(
+                                    "Refusal detected for session %s: %r",
+                                    request.session_id,
+                                    buffer[:80],
+                                )
                                 refused = True
                                 break
                             if (
@@ -322,6 +329,11 @@ class ChatService:
                         buffer, final=True
                     )
                     if classification is RefusalOpeningState.REFUSAL:
+                        logger.warning(
+                            "Final refusal detected for session %s: %r",
+                            request.session_id,
+                            buffer[:80],
+                        )
                         refused = True
                     elif (
                         not has_substantive_output(buffer)

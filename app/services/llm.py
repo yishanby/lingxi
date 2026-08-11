@@ -1,4 +1,4 @@
-"""LLM backend abstraction – calls OpenAI-compatible and Anthropic APIs."""
+﻿"""LLM backend abstraction â€“ calls OpenAI-compatible and Anthropic APIs."""
 
 from __future__ import annotations
 
@@ -31,11 +31,11 @@ async def chat_completion(
     """Send a chat-completion request and return a dict with 'content' and 'usage'.
 
     Supports:
-    - ``openai`` / ``custom`` – OpenAI-compatible ``/chat/completions``
-    - ``anthropic`` – Anthropic Messages API ``/v1/messages``
+    - ``openai`` / ``custom`` â€“ OpenAI-compatible ``/chat/completions``
+    - ``anthropic`` â€“ Anthropic Messages API ``/v1/messages``
     """
     params = params or {}
-    timeout = httpx.Timeout(120.0, connect=10.0)
+    timeout = httpx.Timeout(300.0, connect=15.0)
 
     if provider in ("openai", "custom"):
         return await _openai_compatible(
@@ -59,7 +59,7 @@ async def chat_completion(
         raise LLMError(f"Unknown provider: {provider}")
 
 
-# ── OpenAI-compatible ────────────────────────────────────────────────────────
+# â”€â”€ OpenAI-compatible â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 async def _openai_compatible(
     *,
@@ -91,7 +91,7 @@ async def _openai_compatible(
         }
 
 
-# ── Anthropic Messages API ───────────────────────────────────────────────────
+# â”€â”€ Anthropic Messages API â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 async def _anthropic(
     *,
@@ -147,7 +147,7 @@ async def _anthropic(
         }
 
 
-# ── Streaming variants ────────────────────────────────────────────────────────
+# â”€â”€ Streaming variants â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 async def chat_completion_stream(
     *,
@@ -164,7 +164,7 @@ async def chat_completion_stream(
     All other items are text strings (content deltas).
     """
     params = params or {}
-    timeout = httpx.Timeout(120.0, connect=10.0)
+    timeout = httpx.Timeout(300.0, connect=15.0)
 
     if provider in ("openai", "custom"):
         async for chunk in _openai_compatible_stream(
@@ -303,7 +303,7 @@ async def _anthropic_stream(
             yield {"usage": usage}
 
 
-# ── Helpers ──────────────────────────────────────────────────────────────────
+# â”€â”€ Helpers â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 def _merge_consecutive_roles(
     messages: list[dict[str, str]],

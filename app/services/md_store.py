@@ -172,7 +172,7 @@ _INVALIDATION_INTENT_DOCUMENT = re.compile(
     rf"<!-- target-chat-sha256: (?P<target_chat_sha256>{_INTENT_SHA256}) -->\n\Z"
 )
 
-_SAFE_CHARACTER_NAME = re.compile(r"[\w\u3400-\u9fff .-]{1,120}")
+_SAFE_CHARACTER_NAME = re.compile(r"[\w\u3400-\u9fff .\-·()（）]{1,120}")
 _WINDOWS_RESERVED_NAMES = {
     "CON",
     "PRN",

@@ -165,6 +165,36 @@ def build_reply_card(char_name: str, content: str) -> dict:
     }
 
 
+# ── Image upload (for character avatars) ───────────────────────────────────
+
+def upload_feishu_image(data: bytes) -> str | None:
+    """Upload PNG bytes to Feishu, return image_key (or None on failure)."""
+    try:
+        token = get_tenant_access_token()
+        with httpx.Client(timeout=30) as client:
+            resp = client.post(
+                f"{_FEISHU_BASE}/im/v1/images",
+                headers={"Authorization": f"Bearer {token}"},
+                data={"image_type": "message"},
+                files={"image": ("avatar.png", data, "image/png")},
+            )
+        payload = resp.json()
+        if payload.get("code") != 0:
+            logger.warning(f"upload_feishu_image failed: {payload}")
+            return None
+        return payload["data"]["image_key"]
+    except Exception:
+        logger.exception("upload_feishu_image failed")
+        return None
+
+
+def get_character_avatar_key(name: str) -> str | None:
+    """Cached image_key for a character's avatar."""
+    from app.services.avatar import get_image_key
+
+    return get_image_key(name, upload_feishu_image)
+
+
 # ── Streaming Card (CardKit) ────────────────────────────────────────────────
 
 _CARDKIT_BASE = "https://open.feishu.cn/open-apis/cardkit/v1/cards"
@@ -177,6 +207,24 @@ def create_streaming_card(chat_id: str, char_name: str) -> tuple[str, str] | Non
     """Create a CardKit streaming card. Returns (card_id, message_id) or None."""
     try:
         token = get_tenant_access_token()
+
+        body_elements = []
+        # Optional avatar row (per-chat toggle; must never block the reply)
+        try:
+            from app.services.avatar import avatar_card_element, is_enabled
+
+            if is_enabled(chat_id):
+                img_key = get_character_avatar_key(char_name)
+                if img_key:
+                    body_elements.append(avatar_card_element(img_key, char_name))
+                    body_elements.append({"tag": "hr"})
+        except Exception:
+            logger.warning("avatar row skipped", exc_info=True)
+
+        body_elements.append(
+            {"tag": "markdown", "content": "┃", "element_id": "content"}
+        )
+
         card_json = {
             "schema": "2.0",
             "config": {
@@ -191,11 +239,7 @@ def create_streaming_card(chat_id: str, char_name: str) -> tuple[str, str] | Non
                 "title": {"tag": "plain_text", "content": char_name},
                 "template": "violet",
             },
-            "body": {
-                "elements": [
-                    {"tag": "markdown", "content": "┃", "element_id": "content"}
-                ]
-            },
+            "body": {"elements": body_elements},
         }
 
         # Step 1: Create card
@@ -719,6 +763,11 @@ def _handle_command(text: str, chat_id: str, sender_id: str) -> None:
             "/chars search <名字> — 搜索角色相关历史\n"
             "/chars rebuild <名字> — 从历史重建角色档案\n"
             "/chars rebuildall — 重建所有角色档案\n\n"
+            "🎨 头像渲染\n"
+            "/avatar — 查看头像渲染状态\n"
+            "/avatar on — 开启（卡片显示角色头像）\n"
+            "/avatar off — 关闭\n"
+            "/avatar preview <名字> — 预览某角色的头像\n\n"
             "/help — 显示此帮助信息"
         )
         send_text(chat_id, help_text)
@@ -1210,6 +1259,63 @@ def _handle_command(text: str, chat_id: str, sender_id: str) -> None:
         except Exception as exc:
             logger.exception("chars command failed")
             send_text(chat_id, f"角色命令失败: {exc}")
+        return
+
+    elif cmd == "/avatar":
+        try:
+            from app.services import avatar as _av
+
+            parts = text.split(maxsplit=2)
+            sub = parts[1].lower() if len(parts) > 1 else ""
+
+            if sub in ("on", "off"):
+                _av.set_enabled(chat_id, sub == "on")
+                state = "已开启 ✅" if sub == "on" else "已关闭 ❌"
+                send_text(chat_id, f"🎨 头像渲染{state}")
+
+            elif sub == "preview":
+                if len(parts) < 3:
+                    send_text(chat_id, "用法: /avatar preview <角色名>")
+                    return
+                name = parts[2].strip()
+                key = get_character_avatar_key(name)
+                if not key:
+                    send_text(chat_id, f"❌ 头像生成/上传失败: {name}")
+                    return
+                token = get_tenant_access_token()
+                with httpx.Client(timeout=15) as client:
+                    client.post(
+                        f"{_FEISHU_BASE}/im/v1/messages?receive_id_type=chat_id",
+                        headers={
+                            "Authorization": f"Bearer {token}",
+                            "Content-Type": "application/json",
+                        },
+                        json={
+                            "receive_id": chat_id,
+                            "msg_type": "image",
+                            "content": json.dumps({"image_key": key}),
+                        },
+                    )
+
+            else:
+                enabled = _av.is_enabled(chat_id)
+                try:
+                    cached = len(_av._load_cache())
+                except Exception:
+                    cached = 0
+                send_text(
+                    chat_id,
+                    "🎨 头像渲染状态\n\n"
+                    f"开关：{'开启 ✅' if enabled else '关闭 ❌'}\n"
+                    f"图源：{_av.source_name()}\n"
+                    f"已缓存：{cached} 张\n\n"
+                    "/avatar on — 开启\n"
+                    "/avatar off — 关闭\n"
+                    "/avatar preview <名字> — 预览头像",
+                )
+        except Exception as exc:
+            logger.exception("avatar command failed")
+            send_text(chat_id, f"头像命令失败: {exc}")
         return
 
     elif cmd == "/stats":
