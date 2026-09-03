@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import inspect
 import logging
@@ -463,7 +464,11 @@ class ChatService:
             ordered_character_context=ordered_character_context,
         )
         try:
-            result = self._context_builder.build(sources)
+            build_fn = self._context_builder.build
+            if inspect.iscoroutinefunction(build_fn):
+                result = await build_fn(sources)
+            else:
+                result = await asyncio.to_thread(build_fn, sources)
         except ValueError as exc:
             raise ContextBudgetExceeded(SAFE_CONTEXT_ERROR) from exc
         return copy.deepcopy(result.messages)

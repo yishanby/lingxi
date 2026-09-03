@@ -453,6 +453,7 @@ def _stream_llm_to_card(
     This ensures the card always catches up quickly.
     """
     full_text = ""
+    stream_error: str | None = None
     last_enqueue_time = 0.0
     ENQUEUE_INTERVAL = 0.3  # how often we push a snapshot to the updater
 
@@ -460,7 +461,7 @@ def _stream_llm_to_card(
     logger.info(f"Starting stream: session={session_id}, card={card_id}")
 
     try:
-        with httpx.Client(timeout=httpx.Timeout(120.0, connect=10.0)) as client:
+        with httpx.Client(timeout=httpx.Timeout(300.0, connect=10.0)) as client:
             with client.stream(
                 "POST",
                 f"{API_BASE}/api/sessions/{session_id}/message/stream",
@@ -475,7 +476,8 @@ def _stream_llm_to_card(
                     try:
                         data = json.loads(data_str)
                         if "error" in data:
-                            logger.error(f"Stream error: {data['error']}")
+                            stream_error = data["error"]
+                            logger.error(f"Stream error: {stream_error}")
                             break
                         delta = data.get("delta", "")
                         if delta:
@@ -486,7 +488,8 @@ def _stream_llm_to_card(
                                 last_enqueue_time = now
                     except (json.JSONDecodeError, KeyError):
                         continue
-    except Exception:
+    except Exception as exc:
+        stream_error = stream_error or str(exc)
         logger.exception("_stream_llm_to_card failed")
 
     logger.info(f"Stream done: {len(full_text)} chars, closing card")
@@ -494,6 +497,8 @@ def _stream_llm_to_card(
     # Avatars for characters that actually appear in the reply (toggle-gated;
     # must never block or corrupt the reply itself)
     final_text = _strip_code_blocks(full_text)
+    if not final_text and stream_error:
+        final_text = f"⚠️ {stream_error}"
     try:
         from app.services.avatar import is_enabled
 
@@ -507,13 +512,13 @@ def _stream_llm_to_card(
     # Final close (waits for at most one in-flight update then closes)
     enqueue_final(final_text)
     worker_thread.join(timeout=10)
-    return full_text
+    return full_text if not stream_error else ""
 
 
 # ── Internal API calls (SYNCHRONOUS, to our own FastAPI backend) ─────────────
 
 def api_get(path: str):
-    with httpx.Client(timeout=30) as client:
+    with httpx.Client(timeout=120) as client:
         resp = client.get(f"{API_BASE}{path}")
         resp.raise_for_status()
         return resp.json()
@@ -714,8 +719,9 @@ def _handle_message(chat_id: str, sender_id: str, text: str) -> None:
             # Fallback: use stream endpoint but collect full text, then send as card
             logger.info(f"Streaming card failed, falling back to text-collect mode")
             full_reply = ""
+            fallback_error: str | None = None
             try:
-                with httpx.Client(timeout=httpx.Timeout(120.0, connect=10.0)) as client:
+                with httpx.Client(timeout=httpx.Timeout(300.0, connect=10.0)) as client:
                     with client.stream(
                         "POST",
                         f"{API_BASE}/api/sessions/{session['id']}/message/stream",
@@ -730,7 +736,8 @@ def _handle_message(chat_id: str, sender_id: str, text: str) -> None:
                             try:
                                 data = json.loads(data_str)
                                 if "error" in data:
-                                    logger.error(f"Fallback stream error: {data['error']}")
+                                    fallback_error = data["error"]
+                                    logger.error(f"Fallback stream error: {fallback_error}")
                                     break
                                 delta = data.get("delta", "")
                                 if delta:
@@ -738,6 +745,7 @@ def _handle_message(chat_id: str, sender_id: str, text: str) -> None:
                             except (json.JSONDecodeError, KeyError):
                                 continue
             except Exception as exc:
+                fallback_error = fallback_error or str(exc)
                 logger.exception("Fallback stream failed")
                 send_text(chat_id, f"生成回复出错: {exc}")
                 return
@@ -746,8 +754,11 @@ def _handle_message(chat_id: str, sender_id: str, text: str) -> None:
                 display_text = _strip_code_blocks(full_reply)
                 card = build_reply_card(char_name, display_text)
                 send_card(chat_id, card)
-                logger.info(f"Fallback reply from {char_name} in {chat_id} ({len(full_reply)} chars)")
-                _check_memory_size_hint(chat_id, session["id"])
+                if not fallback_error:
+                    logger.info(f"Fallback reply from {char_name} in {chat_id} ({len(full_reply)} chars)")
+                    _check_memory_size_hint(chat_id, session["id"])
+            elif fallback_error:
+                send_text(chat_id, f"⚠️ {fallback_error}")
             else:
                 logger.warning(f"Empty fallback reply in {chat_id}")
 

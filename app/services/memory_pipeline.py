@@ -31,6 +31,12 @@ from app.services.stage_receipts import (
 )
 
 
+# Largest batch of pending records handed to the LLM in one pipeline run.
+# Long histories are fine; oversized single batches are what caused the
+# 413/502 failures that previously froze the checkpoint.
+_MAX_PENDING_PER_RUN = 60
+
+
 class MemoryPipeline:
     """Run recoverable memory stages against one authoritative chat snapshot."""
 
@@ -335,17 +341,6 @@ class MemoryPipeline:
 
         total = records[-1].number if records else 0
 
-        # Skip sessions with excessively long histories that would exceed
-        # LLM context limits (413/502 errors seen for >100k tokens).
-        _MAX_RECORDS_FOR_PIPELINE = 500
-        if total > _MAX_RECORDS_FOR_PIPELINE:
-            import logging as _logging
-            _logging.getLogger(__name__).warning(
-                "Skipping memory pipeline for session %s: %d messages exceeds limit",
-                session_id, total,
-            )
-            return
-
         source = chat_source_identity(records)
         try:
             state = await self._recover_invalidation(
@@ -378,6 +373,8 @@ class MemoryPipeline:
                     else None
                 )
                 if result is None:
+                    if len(pending) > _MAX_PENDING_PER_RUN:
+                        pending = pending[-_MAX_PENDING_PER_RUN:]
                     result = await self.update_story(
                         session_id,
                         pending,
@@ -430,6 +427,13 @@ class MemoryPipeline:
                         records,
                         state.last_memory_message,
                     )
+                    # A long history is fine; a huge single batch is what
+                    # triggers 413/502. The stage always reports
+                    # checkpoint=total, so keep the newest slice (the part
+                    # that still matters for character state) rather than
+                    # failing outright on a large backlog.
+                    if len(pending) > _MAX_PENDING_PER_RUN:
+                        pending = pending[-_MAX_PENDING_PER_RUN:]
                     result = await memory.extract_memory_and_characters(
                         session_id,
                         self._messages(pending),
@@ -583,6 +587,8 @@ class MemoryPipeline:
                         records,
                         state.last_assets_message,
                     )
+                    if len(pending) > _MAX_PENDING_PER_RUN:
+                        pending = pending[-_MAX_PENDING_PER_RUN:]
                     result = await memory.update_assets(
                         session_id,
                         self._messages(pending),

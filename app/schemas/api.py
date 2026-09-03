@@ -125,7 +125,7 @@ class SessionMessageIn(BaseModel):
 
 class BackendCreate(BaseModel):
     name: str = Field(..., min_length=1, max_length=256)
-    provider: str = Field(..., pattern=r"^(openai|anthropic|custom)$")
+    provider: str = Field(..., pattern=r"^(openai|anthropic|custom|responses|openai_responses)$")
     api_key: str = ""
     model: str = ""
     base_url: str = ""
@@ -134,7 +134,7 @@ class BackendCreate(BaseModel):
 
 class BackendUpdate(BaseModel):
     name: Optional[str] = Field(None, min_length=1, max_length=256)
-    provider: Optional[str] = Field(None, pattern=r"^(openai|anthropic|custom)$")
+    provider: Optional[str] = Field(None, pattern=r"^(openai|anthropic|custom|responses|openai_responses)$")
     api_key: Optional[str] = None
     model: Optional[str] = None
     base_url: Optional[str] = None

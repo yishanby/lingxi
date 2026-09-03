@@ -5132,3 +5132,61 @@ async def test_two_pipelines_sharing_store_serialize_same_session(
     await asyncio.gather(first, second)
 
     assert calls == 1
+
+
+@pytest.mark.asyncio
+async def test_story_and_assets_stages_cap_pending_records_to_max_window(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "story_state_interval_messages", 2)
+    monkeypatch.setattr(settings, "memory_extract_interval_messages", 200)
+    monkeypatch.setattr(settings, "episode_size_messages", 200)
+    monkeypatch.setattr(settings, "rag_index_interval_messages", 200)
+    monkeypatch.setattr(settings, "assets_interval_messages", 2)
+    store = MarkdownMemoryStore(tmp_path)
+    # Seed 70 message pairs (140 records) to exceed _MAX_PENDING_PER_RUN (60)
+    for pair in range(1, 71):
+        await store.append_pair(
+            1,
+            f"user message {pair}",
+            f"assistant reply {pair}",
+            char_name="Character",
+            user_name="User",
+        )
+
+    story_records_seen: list[int] = []
+    assets_messages_seen: list[str] = []
+
+    async def update_story(
+        store_arg,
+        session_id,
+        records,
+        complete,
+        *,
+        source,
+    ):
+        story_records_seen.extend(r.number for r in records)
+        return await _completed_story_result(store_arg, session_id, source)
+
+    async def update_assets(session_id, messages, backend, *, store, source):
+        assets_messages_seen.extend(m["content"] for m in messages)
+        return await _completed_assets_result(store, session_id, source)
+
+    monkeypatch.setattr(story_memory, "update_story_state", update_story)
+    monkeypatch.setattr(memory, "update_assets", update_assets)
+
+    pipeline = MemoryPipeline(store)
+    await pipeline.run(1, BACKEND)
+
+    assert len(story_records_seen) == 60
+    assert story_records_seen[0] == 81
+    assert story_records_seen[-1] == 140
+
+    assert len(assets_messages_seen) == 60
+    assert "user message 41" in assets_messages_seen[0]
+    assert "assistant reply 70" in assets_messages_seen[-1]
+
+    state = await store.load_state(1)
+    assert state.last_story_state_message == 140
+    assert state.last_assets_message == 140

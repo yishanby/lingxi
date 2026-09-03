@@ -789,6 +789,38 @@ async def test_send_supports_synchronous_memory_submitter_without_false_failure(
 
 
 @pytest.mark.asyncio
+async def test_context_builder_runs_in_thread_preserving_exceptions(tmp_path) -> None:
+    class ThreadCheckingBuilder:
+        def __init__(self):
+            self.thread_id = None
+
+        def build(self, sources: Any) -> Any:
+            import threading
+            self.thread_id = threading.get_ident()
+            return SimpleNamespace(messages=[{"role": "user", "content": "built in thread"}])
+
+    class CustomExceptionBuilder:
+        def build(self, sources: Any) -> Any:
+            raise KeyError("custom error from builder")
+
+    store = MarkdownMemoryStore(tmp_path)
+    manager = MemoryManager()
+    builder = ThreadCheckingBuilder()
+
+    async def complete(messages: list[dict[str, Any]]) -> dict[str, Any]:
+        return {"content": "正文", "usage": USAGE}
+
+    import threading
+    main_thread_id = threading.get_ident()
+    await ChatService(store, manager, completion=complete, context_builder=builder).send(request())
+    assert builder.thread_id is not None
+    assert builder.thread_id != main_thread_id
+
+    with pytest.raises(KeyError, match="custom error from builder"):
+        await ChatService(store, manager, completion=complete, context_builder=CustomExceptionBuilder()).send(request())
+
+
+@pytest.mark.asyncio
 async def test_context_budget_failure_is_typed_and_has_no_side_effects(tmp_path) -> None:
     class FailingBuilder:
         def build(self, sources: Any) -> Any:
