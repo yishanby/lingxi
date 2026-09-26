@@ -587,6 +587,8 @@ def route_env(tmp_path, monkeypatch):
     manager = Manager()
     monkeypatch.setattr(memory, "md_store", store)
     monkeypatch.setattr(main, "memory_task_manager", manager)
+    monkeypatch.setattr(sessions.settings, "dual_model_enabled", False)
+    monkeypatch.setattr(sessions.settings, "plot_planner_backend_id", None)
     backend = {
         "provider": "openai",
         "api_key": "test",
@@ -1925,3 +1927,155 @@ async def test_feishu_context_preparation_failure_sends_safe_error_without_side_
     assert "provider-key" not in sent[0]
     assert await route_env.store.load_chat(1) == []
     assert route_env.manager.submitted == []
+
+@pytest.mark.asyncio
+async def test_sessions_stream_dual_model_handoff_is_hidden_and_not_persisted(
+    route_env, monkeypatch
+) -> None:
+    session, character = entities()
+    db = DB(session, character)
+    writer_backend = dict(route_env.backend)
+    writer_backend["model"] = "mai-code-1.1-flash"
+    planner_backend = {
+        "provider": "responses",
+        "api_key": "test",
+        "model": "gpt-5.6-sol",
+        "base_url": "https://invalid.local",
+        "params": {},
+    }
+    provider_calls: list[tuple[str, list[dict[str, Any]]]] = []
+    usage_calls: list[dict[str, Any]] = []
+
+    monkeypatch.setattr(sessions.settings, "dual_model_enabled", True)
+    monkeypatch.setattr(sessions.settings, "plot_planner_backend_id", 7)
+    monkeypatch.setattr(sessions.settings, "plot_planner_max_output_tokens", 1800)
+    monkeypatch.setattr("app.services.chat_service.settings.stream_guard_chars", 1)
+
+    async def resolve_backend(backend_id, db):
+        return planner_backend if backend_id == 7 else writer_backend
+
+    async def complete(**kwargs):
+        provider_calls.append(("planner", kwargs["messages"]))
+        return {
+            "content": "FACTS: keep the established location. BEATS: advance the reunion.",
+            "usage": {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18},
+        }
+
+    async def stream(**kwargs):
+        provider_calls.append(("writer", kwargs["messages"]))
+        yield "正文"
+        yield {"usage": {"prompt_tokens": 3, "completion_tokens": 5, "total_tokens": 8}}
+
+    async def usage(**kwargs):
+        usage_calls.append(kwargs)
+
+    monkeypatch.setattr(sessions, "_resolve_backend", resolve_backend)
+    monkeypatch.setattr(sessions, "chat_completion", complete)
+    monkeypatch.setattr(sessions, "chat_completion_stream", stream)
+    monkeypatch.setattr(sessions, "record_usage", usage)
+
+    response = await sessions.send_message_stream(
+        1, SessionMessageIn(content="继续。"), db
+    )
+    chunks = [chunk async for chunk in response.body_iterator]
+    body = "".join(
+        chunk.decode() if isinstance(chunk, bytes) else chunk for chunk in chunks
+    )
+
+    assert body.endswith("data: [DONE]\n\n")
+    assert [kind for kind, _ in provider_calls] == ["planner", "writer"]
+    planner_messages = provider_calls[0][1]
+    writer_messages = provider_calls[1][1]
+    assert "hidden plot and continuity planner" in planner_messages[-2]["content"]
+    assert "Hidden plot and continuity plan" in writer_messages[-2]["content"]
+    assert writer_messages[-1]["content"] == "继续。"
+    records = await route_env.store.load_chat(1)
+    assert len(records) == 2
+    assert records[-1].content == f"{REQUIRED_OPENING}\n\n正文"
+    assert all("Hidden plot" not in record.content for record in records)
+    assert [call["model"] for call in usage_calls] == [
+        "gpt-5.6-sol",
+        "mai-code-1.1-flash",
+    ]
+
+@pytest.mark.asyncio
+async def test_sessions_rest_dual_model_uses_plan_but_persists_only_writer(
+    route_env, monkeypatch
+) -> None:
+    session, character = entities()
+    db = DB(session, character)
+    writer_backend = {**route_env.backend, "model": "mai-code-1.1-flash"}
+    planner_backend = {**route_env.backend, "model": "gpt-5.6-sol"}
+    calls: list[tuple[str, list[dict[str, Any]]]] = []
+
+    monkeypatch.setattr(sessions.settings, "dual_model_enabled", True)
+    monkeypatch.setattr(sessions.settings, "plot_planner_backend_id", 7)
+
+    async def resolve_backend(backend_id, db):
+        return planner_backend if backend_id == 7 else writer_backend
+
+    async def complete(**kwargs):
+        model = kwargs["model"]
+        calls.append((model, kwargs["messages"]))
+        if model == "gpt-5.6-sol":
+            return {"content": "BEATS: preserve facts and continue.", "usage": {}}
+        assert "Hidden plot and continuity plan" in kwargs["messages"][-2]["content"]
+        return {"content": "正文", "usage": {}}
+
+    monkeypatch.setattr(sessions, "_resolve_backend", resolve_backend)
+    monkeypatch.setattr(sessions, "chat_completion", complete)
+
+    response = await sessions.send_message(
+        1, SessionMessageIn(content="继续。"), db
+    )
+
+    assert [model for model, _ in calls] == ["gpt-5.6-sol", "mai-code-1.1-flash"]
+    assert response.messages[-1].content == f"{REQUIRED_OPENING}\n\n正文"
+    records = await route_env.store.load_chat(1)
+    assert all("Hidden plot" not in record.content for record in records)
+    assert all("BEATS:" not in record.content for record in records)
+
+
+@pytest.mark.asyncio
+async def test_sessions_retry_dual_model_replans_and_persists_only_writer(
+    route_env, monkeypatch
+) -> None:
+    session, character = entities()
+    db = DB(session, character)
+    await route_env.store.append_pair(
+        1,
+        "原始用户消息",
+        f"{REQUIRED_OPENING}\n\n旧回答",
+        char_name=character.name,
+        user_name=session.user_name,
+    )
+    writer_backend = {**route_env.backend, "model": "mai-code-1.1-flash"}
+    planner_backend = {**route_env.backend, "model": "gpt-5.6-sol"}
+    models: list[str] = []
+
+    monkeypatch.setattr(sessions.settings, "dual_model_enabled", True)
+    monkeypatch.setattr(sessions.settings, "plot_planner_backend_id", 7)
+
+    async def resolve_backend(backend_id, db):
+        return planner_backend if backend_id == 7 else writer_backend
+
+    async def complete(**kwargs):
+        models.append(kwargs["model"])
+        if kwargs["model"] == "gpt-5.6-sol":
+            return {"content": "BEATS: retry with continuity.", "usage": {}}
+        assert "Hidden plot and continuity plan" in kwargs["messages"][-2]["content"]
+        return {"content": "新回答", "usage": {}}
+
+    monkeypatch.setattr(sessions, "_resolve_backend", resolve_backend)
+    monkeypatch.setattr(sessions, "chat_completion", complete)
+
+    await sessions.send_message(1, SessionMessageIn(content="/retry"), db)
+
+    assert models == ["gpt-5.6-sol", "mai-code-1.1-flash"]
+    records = await route_env.store.load_chat(1)
+    assert [record.content for record in records] == [
+        "原始用户消息",
+        f"{REQUIRED_OPENING}\n\n新回答",
+    ]
+    assert all("Hidden plot" not in record.content for record in records)
+    assert all("BEATS:" not in record.content for record in records)

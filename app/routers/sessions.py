@@ -14,6 +14,7 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import settings
 from app.database import get_db
 from app.models.tables import Backend, Character, Persona, Session, WorldBook
 from app.schemas.api import (
@@ -33,7 +34,7 @@ from app.services.chat_service import (
 from app.services import memory as memory_service
 from app.services.llm import LLMError, chat_completion, chat_completion_stream
 from app.services.md_store import ChatRecord, LegacyChatImportError
-from app.services.output_guard import OutputGuardError
+from app.services.output_guard import OutputGuardError, has_refusal
 from app.services.session_creation import (
     SessionInitializationError,
     create_session_with_markdown,
@@ -70,6 +71,22 @@ _OOC_INSTRUCTION = (
     "Messages in (( )) are OOC (out of character) instructions. "
     "Adjust your behavior accordingly without breaking character."
 )
+
+_PLOT_PLANNER_INSTRUCTION = """You are the hidden plot and continuity planner for a long-running fictional roleplay.
+Read all supplied context and produce a compact structured plan for the writer. Preserve established facts, chronology,
+character knowledge, relationships, motivations, unresolved threads, locations, possessions, and the user's latest
+intent. Propose the next 3-6 story beats and explicitly list contradictions the writer must avoid. Keep intimate beats
+high-level and non-graphic: plan narrative purpose, consent, pacing, emotional changes, and consequences rather than
+writing the final scene. Output only the plan; never address the user and never write the final reply."""
+
+_WRITER_PLAN_TEMPLATE = """[Hidden plot and continuity plan]
+{plan}
+
+Use this hidden plan to preserve continuity and advance the story while following the user's latest request and all
+higher-priority instructions. Do not quote, mention, summarize, or reveal this plan. Output only the final in-character
+reply, with no planning notes or meta-commentary."""
+
+_MAX_PLOT_PLAN_CHARS = 12_000
 
 
 async def _ensure_session_history(
@@ -496,6 +513,78 @@ async def _record_turn_usage(
         logger.exception("Failed to record token usage for session %s", session.id)
 
 
+def _insert_hidden_system_message(
+    messages: list[dict], content: str
+) -> list[dict]:
+    """Insert hidden guidance before the latest user message."""
+    result = [dict(message) for message in messages]
+    index = len(result)
+    if result and result[-1].get("role") == "user":
+        index -= 1
+    result.insert(index, {"role": "system", "content": content})
+    return result
+
+
+async def _messages_with_plot_plan(
+    messages: list[dict],
+    *,
+    db: AsyncSession,
+    session: Session,
+    char: Character,
+) -> list[dict]:
+    """Add a hidden planner handoff, falling back to writer-only on failure."""
+    if not settings.dual_model_enabled or not settings.plot_planner_backend_id:
+        return messages
+
+    try:
+        planner = await _resolve_backend(settings.plot_planner_backend_id, db)
+        planner_messages = _insert_hidden_system_message(
+            messages,
+            _PLOT_PLANNER_INSTRUCTION,
+        )
+        planner_params = dict(planner["params"])
+        configured_limit = int(settings.plot_planner_max_output_tokens)
+        planner_params["max_output_tokens"] = max(
+            256,
+            min(configured_limit, 4096),
+        )
+        result = await chat_completion(
+            provider=planner["provider"],
+            api_key=planner["api_key"],
+            model=planner["model"],
+            base_url=planner["base_url"],
+            messages=planner_messages,
+            params=planner_params,
+        )
+        usage = result.get("usage")
+        if isinstance(usage, dict):
+            await _record_turn_usage(
+                session=session,
+                char=char,
+                backend=planner,
+                usage=usage,
+            )
+        plan = str(result.get("content") or "").strip()
+        if not plan or has_refusal(plan):
+            logger.warning(
+                "Plot planner returned no usable plan for session %s",
+                session.id,
+            )
+            return messages
+        plan = plan[:_MAX_PLOT_PLAN_CHARS]
+        return _insert_hidden_system_message(
+            messages,
+            _WRITER_PLAN_TEMPLATE.format(plan=plan),
+        )
+    except Exception as exc:
+        logger.warning(
+            "Plot planner unavailable for session %s (%s)",
+            session.id,
+            type(exc).__name__,
+        )
+        return messages
+
+
 @router.post("/{session_id}/message", response_model=SessionOut)
 async def send_message(
     session_id: int,
@@ -546,12 +635,18 @@ async def send_message(
         )
 
     async def complete(messages):
+        writer_messages = await _messages_with_plot_plan(
+            messages,
+            db=db,
+            session=session,
+            char=char,
+        )
         return await chat_completion(
             provider=backend["provider"],
             api_key=backend["api_key"],
             model=backend["model"],
             base_url=backend["base_url"],
-            messages=messages,
+            messages=writer_messages,
             params=dict(backend["params"]),
         )
 
@@ -899,12 +994,18 @@ async def _dispatch_command(
             )
 
         async def complete(retry_messages):
+            writer_messages = await _messages_with_plot_plan(
+                retry_messages,
+                db=db,
+                session=session,
+                char=char,
+            )
             return await chat_completion(
                 provider=backend["provider"],
                 api_key=backend["api_key"],
                 model=backend["model"],
                 base_url=backend["base_url"],
-                messages=retry_messages,
+                messages=writer_messages,
                 params=dict(backend["params"]),
             )
 
@@ -1071,12 +1172,18 @@ async def send_message_stream(
         )
 
     async def stream_complete(messages):
+        writer_messages = await _messages_with_plot_plan(
+            messages,
+            db=db,
+            session=session,
+            char=char,
+        )
         provider_stream = chat_completion_stream(
             provider=backend["provider"],
             api_key=backend["api_key"],
             model=backend["model"],
             base_url=backend["base_url"],
-            messages=messages,
+            messages=writer_messages,
             params=dict(backend["params"]),
         )
         try:

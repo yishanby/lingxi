@@ -60,6 +60,11 @@ class Settings(BaseSettings):
     memory_backup_count: int = 3
     stream_guard_chars: int = 512
 
+    # Dual-model chat pipeline (Planner + Writer)
+    dual_model_enabled: bool = False
+    plot_planner_backend_id: int | None = None
+    plot_planner_max_output_tokens: int = 1800
+
     model_config = {"env_file": ".env", "env_file_encoding": "utf-8"}
 
 
