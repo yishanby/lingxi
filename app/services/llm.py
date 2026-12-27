@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import logging
 from typing import Any, AsyncGenerator
 
@@ -13,6 +14,25 @@ logger = logging.getLogger(__name__)
 
 class LLMError(Exception):
     pass
+
+
+
+_UNSUPPORTED_PARAM_RE = re.compile(
+    r"Unsupported parameter:\s*['\"]([A-Za-z0-9_]+)['\"]",
+    re.IGNORECASE,
+)
+
+
+def _strip_unsupported_param(body: dict[str, Any], error_text: str) -> str | None:
+    """If an OpenAI-compatible gateway rejects an unsupported sampling param, drop it for one retry."""
+    m = _UNSUPPORTED_PARAM_RE.search(error_text or "")
+    if not m:
+        return None
+    bad_key = m.group(1)
+    if bad_key in body and bad_key not in ("model", "messages", "stream"):
+        body.pop(bad_key, None)
+        return bad_key
+    return None
 
 
 def _empty_usage() -> dict[str, int]:
@@ -209,8 +229,14 @@ async def _openai_compatible(
     body: dict[str, Any] = {"model": model, "messages": messages, **params}
 
     async with httpx.AsyncClient(timeout=timeout) as client:
-        resp = await client.post(url, headers=headers, json=body)
-        if resp.status_code != 200:
+        for _ in range(3):
+            resp = await client.post(url, headers=headers, json=body)
+            if resp.status_code == 200:
+                break
+            if resp.status_code == 400 and _strip_unsupported_param(body, resp.text):
+                continue
+            raise LLMError(f"OpenAI API error {resp.status_code}: {resp.text}")
+        else:
             raise LLMError(f"OpenAI API error {resp.status_code}: {resp.text}")
         data = resp.json()
         content = data["choices"][0]["message"]["content"]
@@ -456,34 +482,37 @@ async def _openai_compatible_stream(
     }
 
     async with httpx.AsyncClient(timeout=timeout) as client:
-        async with client.stream("POST", url, headers=headers, json=body) as resp:
-            if resp.status_code != 200:
-                text = await resp.aread()
-                raise LLMError(f"OpenAI API error {resp.status_code}: {text.decode()}")
-            usage = _empty_usage()
-            async for line in resp.aiter_lines():
-                if not line.startswith("data: "):
-                    continue
-                data_str = line[6:]
-                if data_str.strip() == "[DONE]":
-                    break
-                try:
-                    data = json.loads(data_str)
-                    # Check for usage in the final chunk
-                    if data.get("usage"):
-                        u = data["usage"]
-                        usage = {
-                            "prompt_tokens": u.get("prompt_tokens", 0),
-                            "completion_tokens": u.get("completion_tokens", 0),
-                            "total_tokens": u.get("total_tokens", 0),
-                        }
-                    delta = data["choices"][0].get("delta", {}) if data.get("choices") else {}
-                    content = delta.get("content")
-                    if content:
-                        yield content
-                except (json.JSONDecodeError, KeyError, IndexError):
-                    continue
-            yield {"usage": usage}
+        for _ in range(3):
+            async with client.stream("POST", url, headers=headers, json=body) as resp:
+                if resp.status_code != 200:
+                    err_text = (await resp.aread()).decode("utf-8", errors="replace")
+                    if resp.status_code == 400 and _strip_unsupported_param(body, err_text):
+                        continue
+                    raise LLMError(f"OpenAI API error {resp.status_code}: {err_text}")
+                usage = _empty_usage()
+                async for line in resp.aiter_lines():
+                    if not line.startswith("data: "):
+                        continue
+                    data_str = line[6:]
+                    if data_str.strip() == "[DONE]":
+                        break
+                    try:
+                        data = json.loads(data_str)
+                        if data.get("usage"):
+                            u = data["usage"]
+                            usage = {
+                                "prompt_tokens": u.get("prompt_tokens", 0),
+                                "completion_tokens": u.get("completion_tokens", 0),
+                                "total_tokens": u.get("total_tokens", 0),
+                            }
+                        delta = data["choices"][0].get("delta", {}) if data.get("choices") else {}
+                        content = delta.get("content")
+                        if content:
+                            yield content
+                    except (json.JSONDecodeError, KeyError, IndexError):
+                        continue
+                yield {"usage": usage}
+                return
 
 
 async def _anthropic_stream(
