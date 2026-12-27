@@ -79,6 +79,12 @@ class Session(Base):
     summary: Mapped[str] = mapped_column(Text, default="")  # rolling summary of older messages
     summary_up_to: Mapped[int] = mapped_column(Integer, default=0)  # messages[0:N] already summarised
     backend_id: Mapped[Optional[int]] = mapped_column(Integer, ForeignKey("backends.id"), nullable=True)
+    scene_mode: Mapped[str] = mapped_column(String(32), default="auto", server_default="auto")
+    director_backend_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    plot_writer_backend_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    nsfw_writer_backend_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    archivist_backend_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    current_branch: Mapped[str] = mapped_column(String(128), default="main", server_default="main")
     status: Mapped[str] = mapped_column(String(32), default="active")  # active / archived
     created_at: Mapped[datetime.datetime] = mapped_column(
         DateTime, server_default=func.now()
@@ -86,7 +92,7 @@ class Session(Base):
 
     character: Mapped[Character] = relationship(back_populates="sessions")
     persona: Mapped[Optional["Persona"]] = relationship()
-    backend: Mapped[Optional["Backend"]] = relationship()
+    backend: Mapped[Optional["Backend"]] = relationship(foreign_keys=[backend_id])
 
 
 class Backend(Base):
@@ -99,6 +105,8 @@ class Backend(Base):
     model: Mapped[str] = mapped_column(String(256), default="")
     base_url: Mapped[str] = mapped_column(Text, default="")
     params: Mapped[str] = mapped_column(Text, default="{}")  # JSON dict
+    role_tags: Mapped[str] = mapped_column(Text, default="[]", server_default="[]")
+    prompt_profile: Mapped[str] = mapped_column(Text, default="{}", server_default="{}")
     is_default: Mapped[bool] = mapped_column(Integer, default=False)
     created_at: Mapped[datetime.datetime] = mapped_column(
         DateTime, server_default=func.now()
@@ -141,4 +149,20 @@ class Persona(Base):
     )
     updated_at: Mapped[datetime.datetime] = mapped_column(
         DateTime, server_default=func.now(), onupdate=func.now()
+    )
+
+
+import sys as _sys  # noqa: E402
+
+if "app.models.canon" not in _sys.modules:
+    from app.models.canon import (  # noqa: E402,F401
+        DirectorNote,
+        InventoryItem,
+        KnowledgeItem,
+        PlotArc,
+        StoryEntity,
+        StoryEpisode,
+        StoryRelationship,
+        StoryTurn,
+        WorldStateSnapshot,
     )

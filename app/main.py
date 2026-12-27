@@ -13,11 +13,13 @@ from fastapi.staticfiles import StaticFiles
 from app.config import settings
 from app.database import async_session, engine
 from app.models.tables import Base, Session
-from app.routers import backends, characters, feishu, personas, sessions, stats, worldbooks
+from app.routers import backends, characters, feishu, personas, sessions, stats, v3, worldbooks
 from app.services import memory
+from app.services.canon_store import CanonStore
 from app.services.db_migrations import migrate_database as _migrate_database
 from app.services.memory_pipeline import MemoryPipeline
 from app.services.memory_tasks import MemoryTaskManager
+from app.services.v3_tasks import V3TaskManager
 
 logging.basicConfig(
     level=logging.INFO,
@@ -28,6 +30,8 @@ logger = logging.getLogger(__name__)
 STATIC_DIR = Path(__file__).parent / "static"
 memory_pipeline: MemoryPipeline | None = None
 memory_task_manager: MemoryTaskManager | None = None
+canon_store: CanonStore | None = None
+v3_task_manager: V3TaskManager | None = None
 
 
 async def _resolve_memory_backend(session_id: int) -> dict:
@@ -42,10 +46,12 @@ async def _resolve_memory_backend(session_id: int) -> dict:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global memory_pipeline, memory_task_manager
+    global memory_pipeline, memory_task_manager, canon_store, v3_task_manager
 
     memory_pipeline = None
     memory_task_manager = None
+    canon_store = None
+    v3_task_manager = None
     stop_ws_client = None
     ws_start_attempted = False
     try:
@@ -65,6 +71,15 @@ async def lifespan(app: FastAPI):
             await memory_task_manager.start()
             await memory_task_manager.scan_pending_sessions()
 
+        if settings.v3_engine_enabled:
+            canon_store = CanonStore(async_session)
+            v3_task_manager = V3TaskManager(
+                canon_store,
+                memory.md_store,
+                async_session,
+            )
+            await v3_task_manager.start()
+
         from app.services.feishu_ws import set_session_factory, start_ws_client
         from app.services.feishu_ws import stop_ws_client as stop_client
 
@@ -75,14 +90,18 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         try:
-            if memory_task_manager is not None:
-                await memory_task_manager.stop()
+            if v3_task_manager is not None:
+                await v3_task_manager.stop()
         finally:
             try:
-                if ws_start_attempted and stop_ws_client is not None:
-                    stop_ws_client()
+                if memory_task_manager is not None:
+                    await memory_task_manager.stop()
             finally:
-                await engine.dispose()
+                try:
+                    if ws_start_attempted and stop_ws_client is not None:
+                        stop_ws_client()
+                finally:
+                    await engine.dispose()
 
 
 app = FastAPI(
@@ -100,6 +119,7 @@ app.include_router(sessions.router)
 app.include_router(backends.router)
 app.include_router(stats.router)
 app.include_router(feishu.router)
+app.include_router(v3.router)
 
 # ── Static files / SPA ──────────────────────────────────────────────────────
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")

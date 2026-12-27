@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
+import logging
 from typing import Any
 
 from app.config import settings
@@ -34,14 +35,22 @@ from app.services.stage_receipts import (
 # Largest batch of pending records handed to the LLM in one pipeline run.
 # Long histories are fine; oversized single batches are what caused the
 # 413/502 failures that previously froze the checkpoint.
+logger = logging.getLogger(__name__)
+
 _MAX_PENDING_PER_RUN = 60
 
 
 class MemoryPipeline:
     """Run recoverable memory stages against one authoritative chat snapshot."""
 
-    def __init__(self, store: MarkdownMemoryStore) -> None:
+    def __init__(
+        self,
+        store: MarkdownMemoryStore,
+        *,
+        isolate_stage_errors: bool = False,
+    ) -> None:
         self.store = store
+        self.isolate_stage_errors = isolate_stage_errors
 
     def _complete_text(
         self,
@@ -326,15 +335,60 @@ class MemoryPipeline:
             for record in records
         ]
 
-    async def run(self, session_id: int, backend: dict[str, Any]) -> None:
+    async def _run_stage(
+        self,
+        session_id: int,
+        stage_name: str,
+        stage_fn: Callable[[], Awaitable[None]],
+        *,
+        isolate_stage_errors: bool,
+        errors: list[str],
+    ) -> None:
+        try:
+            await stage_fn()
+        except InvalidationIntentError:
+            raise
+        except Exception as exc:
+            if not isolate_stage_errors:
+                raise
+            message = f"{stage_name}: {type(exc).__name__}: {exc}"
+            logger.warning(
+                "MemoryPipeline isolated error in stage %s for session %s (%s)",
+                stage_name,
+                session_id,
+                type(exc).__name__,
+            )
+            errors.append(message)
+            await self._save_changes(
+                session_id,
+                last_error="; ".join(errors),
+            )
+    async def run(
+        self,
+        session_id: int,
+        backend: dict[str, Any],
+        *,
+        isolate_stage_errors: bool | None = None,
+    ) -> None:
+        isolated = (
+            self.isolate_stage_errors
+            if isolate_stage_errors is None
+            else bool(isolate_stage_errors)
+        )
         lock = await self.store.pipeline_lock_for(session_id)
         async with lock:
-            await self._run_serialized(session_id, backend)
+            await self._run_serialized(
+                session_id,
+                backend,
+                isolate_stage_errors=isolated,
+            )
 
     async def _run_serialized(
         self,
         session_id: int,
         backend: dict[str, Any],
+        *,
+        isolate_stage_errors: bool = False,
     ) -> None:
         async with self.store.transaction(session_id) as transaction:
             records = await transaction.load_chat()
@@ -342,6 +396,7 @@ class MemoryPipeline:
         total = records[-1].number if records else 0
 
         source = chat_source_identity(records)
+        stage_errors: list[str] = []
         try:
             state = await self._recover_invalidation(
                 session_id,
@@ -352,264 +407,286 @@ class MemoryPipeline:
                 session_id,
                 total,
             )
-            if (
-                state.rebuild_story_required or
-                total - state.last_story_state_message
-                >= settings.story_state_interval_messages
-            ):
-                force_story = state.rebuild_story_required
-                pending = self._pending_records(
-                    records,
-                    state.last_story_state_message,
-                )
-                result = (
-                    await self._load_verified_receipt(
-                        session_id,
-                        "story",
-                        source,
-                        total,
-                    )
-                    if force_story
-                    else None
-                )
-                if result is None:
-                    if len(pending) > _MAX_PENDING_PER_RUN:
-                        pending = pending[-_MAX_PENDING_PER_RUN:]
-                    result = await self.update_story(
-                        session_id,
-                        pending,
-                        backend,
-                        source=source,
-                    )
-                await self._require_stage_result(
-                    session_id,
-                    result,
-                    stage="story",
-                    source=source,
-                    expected_checkpoint=total,
-                    persist_receipt=force_story,
-                )
-                await self._save_changes(
-                    session_id,
-                    expected_source=source,
-                    last_story_state_message=total,
-                    rebuild_story_required=False,
-                    last_error="",
-                )
 
-            state = await self._load_state(session_id)
-            if (
-                state.rebuild_memory_required or
-                total - state.last_memory_message
-                >= settings.memory_extract_interval_messages
-            ):
-                force_memory = state.rebuild_memory_required
-                result = (
-                    await self._load_verified_receipt(
-                        session_id,
-                        "memory",
-                        source,
-                        total,
-                    )
-                    if force_memory
-                    else None
-                )
-                if result is None and force_memory:
-                    result = await memory.rebuild_memory_and_profiles(
-                        session_id,
-                        self._messages(records),
-                        backend,
-                        store=self.store,
-                        source=source,
-                    )
-                elif result is None:
+            async def _stage_story() -> None:
+                current_state = await self._load_state(session_id)
+                if (
+                    current_state.rebuild_story_required
+                    or total - current_state.last_story_state_message
+                    >= settings.story_state_interval_messages
+                ):
+                    force_story = current_state.rebuild_story_required
                     pending = self._pending_records(
                         records,
-                        state.last_memory_message,
+                        current_state.last_story_state_message,
                     )
-                    # A long history is fine; a huge single batch is what
-                    # triggers 413/502. The stage always reports
-                    # checkpoint=total, so keep the newest slice (the part
-                    # that still matters for character state) rather than
-                    # failing outright on a large backlog.
-                    if len(pending) > _MAX_PENDING_PER_RUN:
-                        pending = pending[-_MAX_PENDING_PER_RUN:]
-                    result = await memory.extract_memory_and_characters(
+                    result = (
+                        await self._load_verified_receipt(
+                            session_id,
+                            "story",
+                            source,
+                            total,
+                        )
+                        if force_story
+                        else None
+                    )
+                    if result is None:
+                        if len(pending) > _MAX_PENDING_PER_RUN:
+                            pending = pending[-_MAX_PENDING_PER_RUN:]
+                        result = await self.update_story(
+                            session_id,
+                            pending,
+                            backend,
+                            source=source,
+                        )
+                    await self._require_stage_result(
                         session_id,
-                        self._messages(pending),
-                        backend,
-                        store=self.store,
+                        result,
+                        stage="story",
                         source=source,
+                        expected_checkpoint=total,
+                        persist_receipt=force_story,
                     )
-                await self._require_stage_result(
-                    session_id,
-                    result,
-                    stage="memory",
-                    source=source,
-                    expected_checkpoint=total,
-                    persist_receipt=force_memory,
-                )
-                await self._save_changes(
-                    session_id,
-                    expected_source=source,
-                    last_memory_message=total,
-                    last_character_message=total,
-                    rebuild_memory_required=False,
-                    last_error="",
-                )
-
-            state = await self._load_state(session_id)
-            force_episode = state.rebuild_episode_required
-            if (
-                force_episode
-                or total - state.last_episode_message
-                >= settings.episode_size_messages
-            ):
-                result = await story_memory.create_due_episodes(
-                    self.store,
-                    session_id,
-                    records,
-                    state.last_episode_message,
-                    self._complete_text(backend),
-                    episode_size=settings.episode_size_messages,
-                    source=source,
-                )
-                result = await self._require_stage_result(
-                    session_id,
-                    result,
-                    stage="episode",
-                    source=source,
-                    expected_checkpoint=None,
-                )
-                await self._save_changes(
-                    session_id,
-                    expected_source=source,
-                    last_episode_message=result.checkpoint,
-                    rebuild_episode_required=False,
-                    last_error="",
-                )
-
-            state = await self._load_state(session_id)
-            force_summary = state.rebuild_summary_required
-            if force_summary or state.last_episode_message > state.last_summary_message:
-                result = (
-                    await self._load_verified_receipt(
+                    await self._save_changes(
                         session_id,
-                        "summary",
-                        source,
-                        state.last_episode_message,
+                        expected_source=source,
+                        last_story_state_message=total,
+                        rebuild_story_required=False,
+                        last_error="",
                     )
-                    if force_summary
-                    else None
-                )
-                if result is None:
-                    result = await story_memory.update_summary_from_episodes(
+
+            async def _stage_memory() -> None:
+                current_state = await self._load_state(session_id)
+                if (
+                    current_state.rebuild_memory_required
+                    or total - current_state.last_memory_message
+                    >= settings.memory_extract_interval_messages
+                ):
+                    force_memory = current_state.rebuild_memory_required
+                    result = (
+                        await self._load_verified_receipt(
+                            session_id,
+                            "memory",
+                            source,
+                            total,
+                        )
+                        if force_memory
+                        else None
+                    )
+                    if result is None and force_memory:
+                        result = await memory.rebuild_memory_and_profiles(
+                            session_id,
+                            self._messages(records),
+                            backend,
+                            store=self.store,
+                            source=source,
+                        )
+                    elif result is None:
+                        pending = self._pending_records(
+                            records,
+                            current_state.last_memory_message,
+                        )
+                        if len(pending) > _MAX_PENDING_PER_RUN:
+                            pending = pending[-_MAX_PENDING_PER_RUN:]
+                        result = await memory.extract_memory_and_characters(
+                            session_id,
+                            self._messages(pending),
+                            backend,
+                            store=self.store,
+                            source=source,
+                        )
+                    await self._require_stage_result(
+                        session_id,
+                        result,
+                        stage="memory",
+                        source=source,
+                        expected_checkpoint=total,
+                        persist_receipt=force_memory,
+                    )
+                    await self._save_changes(
+                        session_id,
+                        expected_source=source,
+                        last_memory_message=total,
+                        last_character_message=total,
+                        rebuild_memory_required=False,
+                        last_error="",
+                    )
+
+            async def _stage_episode() -> None:
+                current_state = await self._load_state(session_id)
+                force_episode = current_state.rebuild_episode_required
+                if (
+                    force_episode
+                    or total - current_state.last_episode_message
+                    >= settings.episode_size_messages
+                ):
+                    result = await story_memory.create_due_episodes(
                         self.store,
                         session_id,
-                        state.last_summary_message,
-                        self._complete_text(backend),
-                        max_tokens=settings.summary_max_tokens,
-                        source=source,
-                    )
-                result = await self._require_stage_result(
-                    session_id,
-                    result,
-                    stage="summary",
-                    source=source,
-                    expected_checkpoint=state.last_episode_message,
-                    persist_receipt=force_summary,
-                )
-                await self._save_changes(
-                    session_id,
-                    expected_source=source,
-                    last_summary_message=result.checkpoint,
-                    rebuild_summary_required=False,
-                    last_error="",
-                )
-
-            state = await self._load_state(session_id)
-            if (
-                state.rebuild_rag_required or
-                total - state.last_rag_message
-                >= settings.rag_index_interval_messages
-            ):
-                result = await rag.build_index(
-                    session_id,
-                    store=self.store,
-                    source=source,
-                    force_rebuild=state.rebuild_rag_required,
-                    embedding_base_url=settings.rag_embedding_base_url,
-                    embedding_api_key=settings.rag_embedding_api_key,
-                    embedding_model=settings.rag_embedding_model,
-                )
-                await self._require_stage_result(
-                    session_id,
-                    result,
-                    stage="rag",
-                    source=source,
-                    expected_checkpoint=total,
-                )
-                await self._save_changes(
-                    session_id,
-                    expected_source=source,
-                    last_rag_message=total,
-                    rebuild_rag_required=False,
-                    last_error="",
-                )
-
-            state = await self._load_state(session_id)
-            if (
-                state.rebuild_assets_required or
-                total - state.last_assets_message
-                >= settings.assets_interval_messages
-            ):
-                force_assets = state.rebuild_assets_required
-                result = (
-                    await self._load_verified_receipt(
-                        session_id,
-                        "assets",
-                        source,
-                        total,
-                    )
-                    if force_assets
-                    else None
-                )
-                if result is None and force_assets:
-                    result = await memory.rebuild_assets(
-                        session_id,
-                        self._messages(records),
-                        backend,
-                        store=self.store,
-                        source=source,
-                    )
-                elif result is None:
-                    pending = self._pending_records(
                         records,
-                        state.last_assets_message,
-                    )
-                    if len(pending) > _MAX_PENDING_PER_RUN:
-                        pending = pending[-_MAX_PENDING_PER_RUN:]
-                    result = await memory.update_assets(
-                        session_id,
-                        self._messages(pending),
-                        backend,
-                        store=self.store,
+                        current_state.last_episode_message,
+                        self._complete_text(backend),
+                        episode_size=settings.episode_size_messages,
                         source=source,
                     )
-                await self._require_stage_result(
+                    result = await self._require_stage_result(
+                        session_id,
+                        result,
+                        stage="episode",
+                        source=source,
+                        expected_checkpoint=None,
+                    )
+                    await self._save_changes(
+                        session_id,
+                        expected_source=source,
+                        last_episode_message=result.checkpoint,
+                        rebuild_episode_required=False,
+                        last_error="",
+                    )
+
+            async def _stage_summary() -> None:
+                current_state = await self._load_state(session_id)
+                force_summary = current_state.rebuild_summary_required
+                if (
+                    force_summary
+                    or current_state.last_episode_message > current_state.last_summary_message
+                ):
+                    result = (
+                        await self._load_verified_receipt(
+                            session_id,
+                            "summary",
+                            source,
+                            current_state.last_episode_message,
+                        )
+                        if force_summary
+                        else None
+                    )
+                    if result is None:
+                        result = await story_memory.update_summary_from_episodes(
+                            self.store,
+                            session_id,
+                            current_state.last_summary_message,
+                            self._complete_text(backend),
+                            max_tokens=settings.summary_max_tokens,
+                            source=source,
+                        )
+                    result = await self._require_stage_result(
+                        session_id,
+                        result,
+                        stage="summary",
+                        source=source,
+                        expected_checkpoint=current_state.last_episode_message,
+                        persist_receipt=force_summary,
+                    )
+                    await self._save_changes(
+                        session_id,
+                        expected_source=source,
+                        last_summary_message=result.checkpoint,
+                        rebuild_summary_required=False,
+                        last_error="",
+                    )
+
+            async def _stage_rag() -> None:
+                current_state = await self._load_state(session_id)
+                if (
+                    current_state.rebuild_rag_required
+                    or total - current_state.last_rag_message
+                    >= settings.rag_index_interval_messages
+                ):
+                    result = await rag.build_index(
+                        session_id,
+                        store=self.store,
+                        source=source,
+                        force_rebuild=current_state.rebuild_rag_required,
+                        embedding_base_url=settings.rag_embedding_base_url,
+                        embedding_api_key=settings.rag_embedding_api_key,
+                        embedding_model=settings.rag_embedding_model,
+                    )
+                    await self._require_stage_result(
+                        session_id,
+                        result,
+                        stage="rag",
+                        source=source,
+                        expected_checkpoint=total,
+                    )
+                    await self._save_changes(
+                        session_id,
+                        expected_source=source,
+                        last_rag_message=total,
+                        rebuild_rag_required=False,
+                        last_error="",
+                    )
+
+            async def _stage_assets() -> None:
+                current_state = await self._load_state(session_id)
+                if (
+                    current_state.rebuild_assets_required
+                    or total - current_state.last_assets_message
+                    >= settings.assets_interval_messages
+                ):
+                    force_assets = current_state.rebuild_assets_required
+                    result = (
+                        await self._load_verified_receipt(
+                            session_id,
+                            "assets",
+                            source,
+                            total,
+                        )
+                        if force_assets
+                        else None
+                    )
+                    if result is None and force_assets:
+                        result = await memory.rebuild_assets(
+                            session_id,
+                            self._messages(records),
+                            backend,
+                            store=self.store,
+                            source=source,
+                        )
+                    elif result is None:
+                        pending = self._pending_records(
+                            records,
+                            current_state.last_assets_message,
+                        )
+                        if len(pending) > _MAX_PENDING_PER_RUN:
+                            pending = pending[-_MAX_PENDING_PER_RUN:]
+                        result = await memory.update_assets(
+                            session_id,
+                            self._messages(pending),
+                            backend,
+                            store=self.store,
+                            source=source,
+                        )
+                    await self._require_stage_result(
+                        session_id,
+                        result,
+                        stage="assets",
+                        source=source,
+                        expected_checkpoint=total,
+                        persist_receipt=force_assets,
+                    )
+                    await self._save_changes(
+                        session_id,
+                        expected_source=source,
+                        last_assets_message=total,
+                        rebuild_assets_required=False,
+                        last_error="",
+                    )
+
+            for stage_name, stage_fn in (
+                ("story", _stage_story),
+                ("memory", _stage_memory),
+                ("episode", _stage_episode),
+                ("summary", _stage_summary),
+                ("rag", _stage_rag),
+                ("assets", _stage_assets),
+            ):
+                await self._run_stage(
                     session_id,
-                    result,
-                    stage="assets",
-                    source=source,
-                    expected_checkpoint=total,
-                    persist_receipt=force_assets,
-                )
-                await self._save_changes(
-                    session_id,
-                    expected_source=source,
-                    last_assets_message=total,
-                    rebuild_assets_required=False,
-                    last_error="",
+                    stage_name,
+                    stage_fn,
+                    isolate_stage_errors=isolate_stage_errors,
+                    errors=stage_errors,
                 )
         except InvalidationIntentError:
             raise

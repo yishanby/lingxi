@@ -3,10 +3,12 @@
 Pipeline:
   character name -> avatar image (pluggable source) -> Feishu image_key (cached) -> card element
 
-Image sources are pluggable. The default is a deterministic text avatar
-(initial glyph on a name-derived color). To plug in a real generator later,
-implement a callable with signature ``(name: str, size: int) -> bytes`` and
-register it via ``set_avatar_source()``.
+Image sources are pluggable. The default is :func:`web_search_avatar`, which
+searches the web for a picture of the character name and uses the first usable
+result as a placeholder; if the search or download fails it falls back to
+:func:`text_avatar` (deterministic initial glyph on a name-derived color).
+Set ``AVATAR_SOURCE=text`` to disable the network lookup entirely, or register
+your own callable ``(name: str, size: int) -> bytes`` via ``set_avatar_source()``.
 """
 
 from __future__ import annotations
@@ -98,7 +100,25 @@ def text_avatar(name: str, size: int = 256) -> bytes:
 
 
 # --- pluggable source -----------------------------------------------------
-_source: AvatarSource = text_avatar
+def web_search_avatar(name: str, size: int = 256) -> bytes:
+    """Placeholder avatar: first usable web image search result for the name.
+
+    Delegates to :mod:`app.services.avatar_web` (imported lazily so the network
+    code stays optional). Raises on failure -> ``render_avatar`` falls back to
+    :func:`text_avatar`.
+    """
+    from app.services.avatar_web import web_avatar
+
+    return web_avatar(name, size)
+
+
+# AVATAR_SOURCE=web (default) searches the web for a placeholder image;
+# AVATAR_SOURCE=text uses the deterministic glyph avatar.
+_source: AvatarSource = (
+    text_avatar
+    if os.getenv("AVATAR_SOURCE", "web").strip().lower() == "text"
+    else web_search_avatar
+)
 
 
 def set_avatar_source(fn: AvatarSource) -> None:
@@ -147,6 +167,18 @@ def _cache_key(name: str, data: bytes) -> str:
     return f"{name}:{hashlib.sha1(data).hexdigest()[:12]}"
 
 
+def _key_cache_enabled() -> bool:
+    """Whether Feishu image_keys are cached.
+
+    Disabled automatically when web avatars are uncached: the picture changes
+    every render, so every entry would be a one-time miss and the cache file
+    would grow without bound.
+    """
+    if os.getenv("AVATAR_CACHE", "1").strip().lower() in ("0", "false", "no", "off"):
+        return False
+    return True
+
+
 def get_image_key(name: str, upload_fn: Callable[[bytes], Optional[str]], size: int = 256) -> Optional[str]:
     """Return a Feishu image_key for the character, uploading only on cache miss.
 
@@ -154,6 +186,10 @@ def get_image_key(name: str, upload_fn: Callable[[bytes], Optional[str]], size: 
     free of transport concerns and easy to test).
     """
     data = render_avatar(name, size)
+
+    if not _key_cache_enabled():
+        return upload_fn(data)
+
     key = _cache_key(name, data)
 
     with _lock:

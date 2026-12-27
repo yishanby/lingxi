@@ -24,6 +24,7 @@ from lark_oapi.event.dispatcher_handler import EventDispatcherHandler
 from lark_oapi.ws import Client as WsClient
 
 from app.config import settings
+from app.services import feishu_card_builder
 
 # ── Event deduplication ──────────────────────────────────────────────────────
 _seen_events: OrderedDict[str, float] = OrderedDict()
@@ -122,47 +123,28 @@ def send_card(chat_id: str, card: dict):
 
 
 def build_character_selection_card(characters: list[dict]) -> dict:
-    options = [
-        {"text": {"tag": "plain_text", "content": c["name"]}, "value": str(c["id"])}
-        for c in characters[:20]
-    ]
-    return {
-        "config": {"wide_screen_mode": True},
-        "header": {
-            "title": {"tag": "plain_text", "content": "🎭 选择角色"},
-            "template": "purple",
-        },
-        "elements": [
-            {
-                "tag": "div",
-                "text": {"tag": "lark_md", "content": "选择一个角色开始 RP 对话："},
-            },
-            {
-                "tag": "action",
-                "actions": [
-                    {
-                        "tag": "select_static",
-                        "placeholder": {"tag": "plain_text", "content": "选择角色..."},
-                        "options": options,
-                        "value": {"action": "select_character"},
-                    },
-                ],
-            },
-        ],
-    }
+    return feishu_card_builder.build_character_selection_card(characters)
 
 
-def build_reply_card(char_name: str, content: str) -> dict:
-    return {
-        "config": {"wide_screen_mode": True},
-        "header": {
-            "title": {"tag": "plain_text", "content": char_name},
-            "template": "violet",
-        },
-        "elements": [
-            {"tag": "div", "text": {"tag": "lark_md", "content": content}},
-        ],
-    }
+def build_reply_card(
+    char_name: str,
+    content: str,
+    *,
+    action_suggestions: list[dict] | None = None,
+    dice_result: dict | None = None,
+    scene_mode: str | None = None,
+    writer_role: str | None = None,
+    escalated_to_nsfw: bool = False,
+) -> dict:
+    return feishu_card_builder.build_reply_card(
+        char_name,
+        content,
+        action_suggestions=action_suggestions,
+        dice_result=dice_result,
+        scene_mode=scene_mode,
+        writer_role=writer_role,
+        escalated_to_nsfw=escalated_to_nsfw,
+    )
 
 
 # ── Image upload (for character avatars) ───────────────────────────────────
@@ -262,26 +244,7 @@ def create_streaming_card(chat_id: str, char_name: str) -> tuple[str, str] | Non
     try:
         token = get_tenant_access_token()
 
-        body_elements = [
-            {"tag": "markdown", "content": "┃", "element_id": "content"}
-        ]
-
-        card_json = {
-            "schema": "2.0",
-            "config": {
-                "streaming_mode": True,
-                "summary": {"content": "[生成中...]"},
-                "streaming_config": {
-                    "print_frequency_ms": {"default": 50},
-                    "print_step": {"default": 1},
-                },
-            },
-            "header": {
-                "title": {"tag": "plain_text", "content": char_name},
-                "template": "violet",
-            },
-            "body": {"elements": body_elements},
-        }
+        card_json = feishu_card_builder.build_streaming_card_json(char_name)
 
         # Step 1: Create card
         resp = _cardkit_client.post(
@@ -454,6 +417,7 @@ def _stream_llm_to_card(
     """
     full_text = ""
     stream_error: str | None = None
+    stream_meta: dict = {}
     last_enqueue_time = 0.0
     ENQUEUE_INTERVAL = 0.3  # how often we push a snapshot to the updater
 
@@ -479,6 +443,10 @@ def _stream_llm_to_card(
                             stream_error = data["error"]
                             logger.error(f"Stream error: {stream_error}")
                             break
+                        meta = data.get("meta")
+                        if isinstance(meta, dict):
+                            stream_meta = meta
+                            continue
                         delta = data.get("delta", "")
                         if delta:
                             full_text += delta
@@ -499,6 +467,14 @@ def _stream_llm_to_card(
     final_text = _strip_code_blocks(full_text)
     if not final_text and stream_error:
         final_text = f"⚠️ {stream_error}"
+
+    if full_text and not stream_error and stream_meta:
+        dice_banner = feishu_card_builder.format_dice_banner(
+            stream_meta.get("dice_result")
+        )
+        if dice_banner:
+            final_text = f"{dice_banner}\n\n---\n{final_text}"
+
     try:
         from app.services.avatar import is_enabled
 
@@ -512,6 +488,22 @@ def _stream_llm_to_card(
     # Final close (waits for at most one in-flight update then closes)
     enqueue_final(final_text)
     worker_thread.join(timeout=10)
+
+    if full_text and not stream_error and chat_id and stream_meta:
+        suggestions = stream_meta.get("action_suggestions")
+        if suggestions:
+            try:
+                actions_card = feishu_card_builder.build_action_suggestions_card(
+                    suggestions,
+                    scene_mode=stream_meta.get("scene_mode"),
+                    writer_role=stream_meta.get("writer_role"),
+                    escalated_to_nsfw=bool(stream_meta.get("escalated_to_nsfw")),
+                )
+                if actions_card is not None:
+                    send_card(chat_id, actions_card)
+            except Exception:
+                logger.warning("action suggestions card skipped", exc_info=True)
+
     return full_text if not stream_error else ""
 
 
@@ -644,15 +636,32 @@ def _on_p2p_entered(data):
 def _on_card_action(data):
     try:
         action = data.event.action
-        option = action.option if hasattr(action, "option") else None
+        option = getattr(action, "option", None)
+        action_value = getattr(action, "value", None)
+        if isinstance(action_value, str):
+            try:
+                action_value = json.loads(action_value)
+            except json.JSONDecodeError:
+                action_value = {}
         open_chat_id = ""
         if hasattr(data.event, "context") and data.event.context:
             open_chat_id = getattr(data.event.context, "open_chat_id", "")
+        sender_id = ""
+        if hasattr(data.event, "operator") and data.event.operator:
+            sender_id = getattr(data.event.operator, "open_id", "") or ""
 
-        logger.info(f"Card action: option={option}, chat={open_chat_id}")
+        logger.info(
+            f"Card action: option={option}, value={action_value}, chat={open_chat_id}"
+        )
 
-        if option and open_chat_id:
-            _handle_card_action(open_chat_id, option)
+        if open_chat_id and (option or isinstance(action_value, dict)):
+            _handle_card_action(
+                open_chat_id,
+                option,
+                action_value=action_value if isinstance(action_value, dict) else None,
+                sender_id=sender_id,
+                async_dispatch=True,
+            )
         return None
     except Exception:
         logger.exception("Error in card_action handler")
@@ -720,6 +729,7 @@ def _handle_message(chat_id: str, sender_id: str, text: str) -> None:
             logger.info(f"Streaming card failed, falling back to text-collect mode")
             full_reply = ""
             fallback_error: str | None = None
+            fallback_meta: dict = {}
             try:
                 with httpx.Client(timeout=httpx.Timeout(300.0, connect=10.0)) as client:
                     with client.stream(
@@ -739,6 +749,10 @@ def _handle_message(chat_id: str, sender_id: str, text: str) -> None:
                                     fallback_error = data["error"]
                                     logger.error(f"Fallback stream error: {fallback_error}")
                                     break
+                                meta = data.get("meta")
+                                if isinstance(meta, dict):
+                                    fallback_meta = meta
+                                    continue
                                 delta = data.get("delta", "")
                                 if delta:
                                     full_reply += delta
@@ -752,7 +766,15 @@ def _handle_message(chat_id: str, sender_id: str, text: str) -> None:
 
             if full_reply:
                 display_text = _strip_code_blocks(full_reply)
-                card = build_reply_card(char_name, display_text)
+                card = build_reply_card(
+                    char_name,
+                    display_text,
+                    action_suggestions=fallback_meta.get("action_suggestions"),
+                    dice_result=fallback_meta.get("dice_result"),
+                    scene_mode=fallback_meta.get("scene_mode"),
+                    writer_role=fallback_meta.get("writer_role"),
+                    escalated_to_nsfw=bool(fallback_meta.get("escalated_to_nsfw")),
+                )
                 send_card(chat_id, card)
                 if not fallback_error:
                     logger.info(f"Fallback reply from {char_name} in {chat_id} ({len(full_reply)} chars)")
@@ -827,10 +849,21 @@ def _handle_command(text: str, chat_id: str, sender_id: str) -> None:
             "/stats — 查看Token用量统计\n\n"
             "🔍 RAG角色检索\n"
             "/chars list — 查看角色档案列表\n"
+            "/chars update [条数] — 从最近对话增量更新角色（默认30条）\n"
+            "/chars catchup [批大小] — 追平积压的提取缺口\n"
             "/chars index — 建立历史对话索引\n"
             "/chars search <名字> — 搜索角色相关历史\n"
             "/chars rebuild <名字> — 从历史重建角色档案\n"
             "/chars rebuildall — 重建所有角色档案\n\n"
+            "🎬 V3 导演与世界状态\n"
+            "/hud — 查看当前世界状态 HUD 卡片\n"
+            "/mode [auto|plot|daily|conflict|intimate] — 查看或切换场景模式\n"
+            "/director [指令|clear] — 注入或清除导演指令\n"
+            "/save [存档名] — 查看或保存世界状态存档点\n"
+            "/load <存档名> — 读取指定存档点\n"
+            "/branch [新分支名|switch <分支名>] — 查看、创建或切换剧情分支\n"
+            "/research <人物名> — 联网检索并补充人物背景设定\n"
+            "/roles [director|plot|nsfw|archivist <后端ID|clear>] — 查看或配置 V3 模型分工\n\n"
             "🎨 头像渲染\n"
             "/avatar — 查看头像渲染状态\n"
             "/avatar on — 开启（卡片显示角色头像）\n"
@@ -1221,6 +1254,233 @@ def _handle_command(text: str, chat_id: str, sender_id: str) -> None:
                 index = asyncio.run(build_and_load_index())
                 send_text(chat_id, f"✅ 索引完成: {index['indexed_messages']} 条消息, {len(index['chunks'])} 个chunk")
 
+            elif sub == "update":
+                # Incremental: extract characters from the most recent messages
+                try:
+                    count = int(parts[2].strip()) if len(parts) > 2 else 30
+                except ValueError:
+                    count = 30
+                count = max(2, min(count, 200))
+
+                backends = api_get("/api/backends")
+                if not backends:
+                    send_text(chat_id, "没有可用的后端配置。")
+                    return
+                bg_id = app_settings.background_backend_id
+                backend = next(
+                    (b for b in backends if bg_id and b.get("id") == bg_id),
+                    backends[0],
+                )
+
+                raw_params = backend.get("params") or {}
+                if isinstance(raw_params, str):
+                    try:
+                        raw_params = json.loads(raw_params)
+                    except ValueError:
+                        raw_params = {}
+                backend_config = {
+                    "provider": backend["provider"],
+                    # /api/backends never exposes api_key
+                    "api_key": app_settings.default_llm_api_key or "dummy",
+                    "model": backend["model"],
+                    "base_url": backend.get("base_url") or "",
+                    "params": raw_params,
+                }
+
+                send_text(
+                    chat_id,
+                    f"🔄 正在从最近 {count} 条对话提取角色信息（模型: {backend_config['model']}）...",
+                )
+
+                async def _snapshot():
+                    out = {}
+                    for n in await list_character_names(sid):
+                        try:
+                            out[n] = await load_character_profile(sid, n) or ""
+                        except ValueError:
+                            continue
+                    return out
+
+                async def _run_update():
+                    from app.services.memory import extract_memory_and_characters
+
+                    store = MarkdownMemoryStore(MEMORY_BASE)
+                    chat = await store.load_chat(sid)
+                    source = chat_source_identity(chat)
+                    records = getattr(chat, "records", chat)
+                    recent = [
+                        {"role": r.role, "content": r.content}
+                        for r in list(records)[-count:]
+                    ]
+                    if not recent:
+                        return {}, {}
+                    before = await _snapshot()
+                    await extract_memory_and_characters(
+                        sid,
+                        recent,
+                        backend_config,
+                        store=store,
+                        source=source,
+                    )
+                    return before, await _snapshot()
+
+                before, after = asyncio.run(_run_update())
+                if not after:
+                    send_text(chat_id, "没有可用的对话记录。")
+                    return
+
+                added = [n for n in after if n not in before]
+                changed = [
+                    n for n in after if n in before and after[n] != before[n]
+                ]
+                if not added and not changed:
+                    send_text(chat_id, "✅ 已完成，没有检测到角色变更。")
+                else:
+                    lines = [f"✅ 角色档案已更新（共 {len(after)} 人）\n"]
+                    if added:
+                        lines.append("🆕 新增:")
+                        lines += [f"  • {n}" for n in added]
+                    if changed:
+                        lines.append("✏️ 更新:")
+                        lines += [f"  • {n}" for n in changed]
+                    send_text(chat_id, "\n".join(lines))
+
+            elif sub == "catchup":
+                # Chew through the entire backlog in batches and advance the
+                # checkpoint. Use when the pipeline has fallen behind.
+                try:
+                    batch = int(parts[2].strip()) if len(parts) > 2 else 60
+                except ValueError:
+                    batch = 60
+                batch = max(10, min(batch, 120))
+
+                backends = api_get("/api/backends")
+                if not backends:
+                    send_text(chat_id, "没有可用的后端配置。")
+                    return
+                bg_id = app_settings.background_backend_id
+                backend = next(
+                    (b for b in backends if bg_id and b.get("id") == bg_id),
+                    backends[0],
+                )
+                raw_params = backend.get("params") or {}
+                if isinstance(raw_params, str):
+                    try:
+                        raw_params = json.loads(raw_params)
+                    except ValueError:
+                        raw_params = {}
+                backend_config = {
+                    "provider": backend["provider"],
+                    "api_key": app_settings.default_llm_api_key or "dummy",
+                    "model": backend["model"],
+                    "base_url": backend.get("base_url") or "",
+                    "params": raw_params,
+                }
+
+                async def _catchup():
+                    from dataclasses import replace as _replace
+
+                    from app.services.memory import (
+                        extract_memory_and_characters,
+                    )
+
+                    store = MarkdownMemoryStore(MEMORY_BASE)
+                    async with store.transaction(sid) as tx:
+                        records = await tx.load_chat()
+                        state = await tx.load_state()
+                    total = records[-1].number if records else 0
+                    start = state.last_character_message
+                    if total - start <= 0:
+                        return start, total, 0, [], []
+
+                    source = chat_source_identity(records)
+                    before = set(await list_character_names(sid))
+
+                    pending = [r for r in records if r.number > start]
+                    batches = [
+                        pending[i:i + batch]
+                        for i in range(0, len(pending), batch)
+                    ]
+                    done = 0
+                    for chunk in batches:
+                        msgs = [
+                            {"role": r.role, "content": r.content}
+                            for r in chunk
+                        ]
+                        try:
+                            await extract_memory_and_characters(
+                                sid,
+                                msgs,
+                                backend_config,
+                                store=store,
+                                source=source,
+                            )
+                        except Exception:
+                            logger.exception("catchup batch failed")
+                            break
+                        done += 1
+
+                    # Advance the checkpoint to what we actually consumed
+                    consumed = (
+                        batches[done - 1][-1].number if done else start
+                    )
+                    async with store.transaction(sid) as tx:
+                        st = await tx.load_state()
+                        await tx.save_state(
+                            _replace(
+                                st,
+                                last_memory_message=consumed,
+                                last_character_message=consumed,
+                                last_error="",
+                            )
+                        )
+
+                    after = set(await list_character_names(sid))
+                    return (
+                        start,
+                        total,
+                        done,
+                        sorted(after - before),
+                        batches,
+                    )
+
+                async def _preview():
+                    store = MarkdownMemoryStore(MEMORY_BASE)
+                    async with store.transaction(sid) as tx:
+                        records = await tx.load_chat()
+                        state = await tx.load_state()
+                    total = records[-1].number if records else 0
+                    return state.last_character_message, total
+
+                cp, total = asyncio.run(_preview())
+                gap = total - cp
+                if gap <= 0:
+                    send_text(chat_id, f"✅ 已是最新（checkpoint {cp}/{total}）。")
+                    return
+
+                rounds = (gap + batch - 1) // batch
+                send_text(
+                    chat_id,
+                    f"🔄 开始追平：checkpoint {cp} → {total}\n"
+                    f"缺口 {gap} 条，分 {rounds} 批（每批 {batch} 条）\n"
+                    f"模型 {backend_config['model']}，预计较慢请耐心等待...",
+                )
+
+                start, total, done, added, batches = asyncio.run(_catchup())
+                lines = [
+                    f"✅ 追平完成：{done}/{len(batches)} 批",
+                    f"checkpoint: {start} → "
+                    f"{batches[done - 1][-1].number if done else start}",
+                ]
+                if added:
+                    lines.append(f"\n🆕 新增角色 ({len(added)}):")
+                    lines += [f"  • {n}" for n in added[:30]]
+                else:
+                    lines.append("\n无新增角色")
+                if done < len(batches):
+                    lines.append("\n⚠️ 部分批次失败，可再次运行 /chars catchup 继续")
+                send_text(chat_id, "\n".join(lines))
+
             elif sub == "rebuild":
                 char_name = parts[2].strip() if len(parts) > 2 else None
                 if not char_name:
@@ -1322,7 +1582,7 @@ def _handle_command(text: str, chat_id: str, sender_id: str) -> None:
                 send_text(chat_id, "🎉 全部角色档案重建完成!")
 
             else:
-                send_text(chat_id, "用法:\n/chars list - 查看角色列表\n/chars index - 建立RAG索引\n/chars search <名字> - 搜索角色相关历史\n/chars rebuild <名字> - 重建单个角色档案\n/chars rebuildall - 重建所有角色档案")
+                send_text(chat_id, "用法:\n/chars list - 查看角色列表\n/chars update [条数] - 从最近对话增量更新角色\n/chars catchup [批大小] - 追平积压的提取缺口\n/chars index - 建立RAG索引\n/chars search <名字> - 搜索角色相关历史\n/chars rebuild <名字> - 重建单个角色档案\n/chars rebuildall - 重建所有角色档案")
 
         except Exception as exc:
             logger.exception("chars command failed")
@@ -1365,8 +1625,53 @@ def _handle_command(text: str, chat_id: str, sender_id: str) -> None:
                         },
                     )
 
+            elif sub == "source":
+                if len(parts) < 3:
+                    send_text(chat_id, "用法: /avatar source <web|text>")
+                    return
+                which = parts[2].strip().lower()
+                if which == "text":
+                    _av.set_avatar_source(_av.text_avatar)
+                elif which == "web":
+                    _av.set_avatar_source(_av.web_search_avatar)
+                else:
+                    send_text(chat_id, "只支持 web 或 text")
+                    return
+                send_text(chat_id, f"🎨 图源已切换为 {_av.source_name()}")
+
+            elif sub == "cache":
+                import os as _os
+
+                if len(parts) < 3:
+                    send_text(chat_id, "用法: /avatar cache <on|off>")
+                    return
+                want = parts[2].strip().lower()
+                if want not in ("on", "off"):
+                    send_text(chat_id, "只支持 on 或 off")
+                    return
+                _os.environ["AVATAR_CACHE"] = "1" if want == "on" else "0"
+                send_text(
+                    chat_id,
+                    "🎨 头像缓存已开启：同一角色固定同一张图"
+                    if want == "on"
+                    else "🎨 头像缓存已关闭：每次重新搜图，同一角色每次不同",
+                )
+
+            elif sub == "refresh":
+                from app.services import avatar_web as _aw
+
+                name = parts[2].strip() if len(parts) > 2 else None
+                _aw.clear_cache(name)
+                send_text(chat_id, f"🎨 已清除网图缓存：{name or '全部'}")
+
             else:
                 enabled = _av.is_enabled(chat_id)
+                try:
+                    from app.services import avatar_web as _aw
+
+                    caching = _aw.cache_enabled()
+                except Exception:
+                    caching = True
                 try:
                     cached = len(_av._load_cache())
                 except Exception:
@@ -1376,10 +1681,14 @@ def _handle_command(text: str, chat_id: str, sender_id: str) -> None:
                     "🎨 头像渲染状态\n\n"
                     f"开关：{'开启 ✅' if enabled else '关闭 ❌'}\n"
                     f"图源：{_av.source_name()}\n"
+                    f"缓存：{'开启（同角色固定同图）' if caching else '关闭（每次换图）'}\n"
                     f"已缓存：{cached} 张\n\n"
                     "/avatar on — 开启\n"
                     "/avatar off — 关闭\n"
-                    "/avatar preview <名字> — 预览头像",
+                    "/avatar preview <名字> — 预览头像\n"
+                    "/avatar source <web|text> — 切换图源（网图/文字）\n"
+                    "/avatar cache <on|off> — 缓存开关（关闭后每次换图）\n"
+                    "/avatar refresh [名字] — 清除网图缓存并重搜",
                 )
         except Exception as exc:
             logger.exception("avatar command failed")
@@ -1414,8 +1723,37 @@ def _handle_command(text: str, chat_id: str, sender_id: str) -> None:
             send_text(chat_id, f"获取统计失败: {exc}")
         return
 
+    elif cmd == "/hud":
+        try:
+            sessions = api_get("/api/sessions?lite=true")
+            session = None
+            for s in sessions:
+                if s.get("feishu_chat_id") == chat_id and s.get("status") == "active":
+                    session = s
+                    break
+            if not session:
+                send_text(chat_id, "没有活跃会话。请先用 /switch 选择角色。")
+                return
+            char_name = None
+            try:
+                characters = api_get("/api/characters")
+                for c in characters:
+                    if c["id"] == session.get("character_id"):
+                        char_name = c["name"]
+                        break
+            except Exception:
+                pass
+            hud = api_get(f"/api/sessions/{session['id']}/hud")
+            card = feishu_card_builder.build_hud_card(hud, char_name=char_name)
+            send_card(chat_id, card)
+        except Exception as exc:
+            logger.exception("HUD command failed")
+            send_text(chat_id, f"❌ 获取世界状态 HUD 失败: {exc}")
+        return
+
     else:
-        # Forward to backend API (handles /memory, /remember, /undo, /retry, etc.)
+        # Forward to backend API (handles /mode, /director, /save, /load, /branch,
+        # /research, /roles, /memory, /remember, /undo, /retry, etc.)
         try:
             sessions = api_get("/api/sessions?lite=true")
             session = None
@@ -1448,9 +1786,52 @@ def _handle_command(text: str, chat_id: str, sender_id: str) -> None:
                 send_text(chat_id, f"❌ 命令执行失败: {err_msg}")
 
 
-def _handle_card_action(chat_id: str, option: str) -> None:
+def _handle_suggest_action(
+    chat_id: str,
+    sender_id: str,
+    action_text: str,
+    *,
+    async_dispatch: bool = False,
+) -> threading.Thread | None:
+    """Dispatch a clicked action suggestion button as the user's next turn."""
+    cleaned = action_text.strip()
+    if not chat_id or not cleaned:
+        return None
+    if async_dispatch:
+        t = threading.Thread(
+            target=_handle_message,
+            args=(chat_id, sender_id, cleaned),
+            daemon=True,
+        )
+        t.start()
+        return t
+    _handle_message(chat_id, sender_id, cleaned)
+    return None
+
+
+def _handle_card_action(
+    chat_id: str,
+    option: str | None = None,
+    *,
+    action_value: dict | None = None,
+    sender_id: str = "",
+    async_dispatch: bool = False,
+) -> None:
+    if isinstance(action_value, dict) and action_value.get("action") == "suggest_action":
+        suggested_text = str(
+            action_value.get("text") or action_value.get("action_text") or ""
+        ).strip()
+        if suggested_text:
+            _handle_suggest_action(
+                chat_id,
+                sender_id,
+                suggested_text,
+                async_dispatch=async_dispatch,
+            )
+        return
+
     try:
-        char_id = int(option)
+        char_id = int(option)  # type: ignore[arg-type]
     except (ValueError, TypeError):
         return
 

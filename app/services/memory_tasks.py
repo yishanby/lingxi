@@ -130,6 +130,14 @@ class MemoryTaskManager:
                 await asyncio.sleep(15)
                 backend = await self.backend_resolver(session_id)
                 await self.pipeline.run(session_id, backend)
+                if settings.memory_health_enabled:
+                    from app.services import memory_health
+
+                    await memory_health.monitor(
+                        self.pipeline.store,
+                        session_id,
+                        backend,
+                    )
             except asyncio.CancelledError:
                 cancelled = True
                 raise

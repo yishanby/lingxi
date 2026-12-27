@@ -60,12 +60,56 @@ class Settings(BaseSettings):
     memory_backup_count: int = 3
     stream_guard_chars: int = 512
 
+    # Extraction health monitoring
+    memory_health_enabled: bool = True
+    memory_health_autoheal: bool = True
+
     # Dual-model chat pipeline (Planner + Writer)
     dual_model_enabled: bool = False
     plot_planner_backend_id: int | None = None
     plot_planner_max_output_tokens: int = 1800
 
+    # V3 engine & Canon DB pipeline
+    v3_engine_enabled: bool = True
+    director_backend_id: int | None = None
+    plot_writer_backend_id: int | None = None
+    nsfw_writer_backend_id: int | None = None
+    nsfw_fallback_writer_backend_id: int | None = None
+    nsfw_ephemeral_alias_enabled: bool = False
+    archivist_backend_id: int | None = None
+    director_max_output_tokens: int = 1800
+    archivist_max_output_tokens: int = 1600
+    pacing_stagnation_turns: int = 3
+    world_tick_interval_turns: int = 6
+    enable_action_suggestions: bool = True
+    enable_dice_checks: bool = True
+    canon_episode_size_turns: int = 10
+    default_scene_mode: str = "auto"
+
+    # Web research enrichment for real-world / unknown characters
+    web_research_enabled: bool = True
+    web_research_timeout_sec: float = 4.0
+    web_research_max_chars: int = 900
+    web_research_cache_dir: str = "data/research_cache"
+    web_research_max_per_turn: int = 2
+
     model_config = {"env_file": ".env", "env_file_encoding": "utf-8"}
+
+    @property
+    def resolved_director_backend_id(self) -> int | None:
+        return (
+            self.director_backend_id
+            if self.director_backend_id is not None
+            else self.plot_planner_backend_id
+        )
+
+    @property
+    def resolved_archivist_backend_id(self) -> int | None:
+        return (
+            self.archivist_backend_id
+            if self.archivist_backend_id is not None
+            else self.background_backend_id
+        )
 
 
 settings = Settings()

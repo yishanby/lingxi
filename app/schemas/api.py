@@ -112,6 +112,12 @@ class SessionOut(BaseModel):
     messages: list[MessageItem]
     status: str
     created_at: datetime.datetime
+    scene_mode: str = "auto"
+    current_branch: str = "main"
+    director_backend_id: Optional[int] = None
+    plot_writer_backend_id: Optional[int] = None
+    nsfw_writer_backend_id: Optional[int] = None
+    archivist_backend_id: Optional[int] = None
 
     model_config = {"from_attributes": True}
 
@@ -130,6 +136,8 @@ class BackendCreate(BaseModel):
     model: str = ""
     base_url: str = ""
     params: dict[str, Any] = {}
+    role_tags: list[str] = []
+    prompt_profile: dict[str, Any] = {}
 
 
 class BackendUpdate(BaseModel):
@@ -139,6 +147,8 @@ class BackendUpdate(BaseModel):
     model: Optional[str] = None
     base_url: Optional[str] = None
     params: Optional[dict[str, Any]] = None
+    role_tags: Optional[list[str]] = None
+    prompt_profile: Optional[dict[str, Any]] = None
 
 
 class BackendOut(BaseModel):
@@ -148,6 +158,8 @@ class BackendOut(BaseModel):
     model: str
     base_url: str
     params: dict[str, Any]
+    role_tags: list[str] = []
+    prompt_profile: dict[str, Any] = {}
     created_at: datetime.datetime
     updated_at: datetime.datetime
     # api_key intentionally excluded from output

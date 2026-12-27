@@ -14,12 +14,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.database import get_db
 from app.models.tables import Character, Session
+from app.services import feishu_card_builder, feishu_client
 from app.services import memory as memory_service
-from app.services import feishu_client
 from app.services.chat_service import ChatService, ContextBudgetExceeded
 from app.services.llm import chat_completion
-from app.services.output_guard import OutputGuardError
 from app.services.md_store import ChatRecord
+from app.services.output_guard import OutputGuardError
 from app.services.session_creation import (
     SessionInitializationError,
     create_session_with_markdown,
@@ -28,6 +28,26 @@ from app.services.token_tracker import record_usage
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/feishu", tags=["feishu"])
+
+_SESSION_FORWARDED_COMMANDS = frozenset(
+    {
+        "/hud",
+        "/mode",
+        "/director",
+        "/save",
+        "/load",
+        "/branch",
+        "/research",
+        "/roles",
+        "/undo",
+        "/retry",
+        "/memory",
+        "/remember",
+        "/assets",
+        "/summary",
+        "/chars",
+    }
+)
 
 
 @router.post("/webhook")
@@ -90,24 +110,13 @@ async def _handle_bot_added(event: dict[str, Any], db: AsyncSession) -> None:
 
 # ── Incoming message ─────────────────────────────────────────────────────────
 
-async def _handle_message(event: dict[str, Any], db: AsyncSession) -> None:
-    message = event.get("message", {})
-    chat_id = message.get("chat_id", "")
-    sender = event.get("sender", {}).get("sender_id", {}).get("open_id", "")
-    if message.get("message_type", "") != "text":
-        return
-
-    content_json = message.get("content", "{}")
-    try:
-        text = json.loads(content_json).get("text", "").strip()
-    except json.JSONDecodeError:
-        text = content_json.strip()
-    if not text:
-        return
-    if text.startswith("/"):
-        await _handle_command(text, chat_id, sender, db)
-        return
-
+async def _process_chat_turn(
+    chat_id: str,
+    sender: str,
+    text: str,
+    db: AsyncSession,
+) -> None:
+    """Execute one chat turn through the unified V3/V2 sessions pipeline."""
     result = await db.execute(
         select(Session).where(
             Session.feishu_chat_id == chat_id, Session.status == "active"
@@ -129,43 +138,16 @@ async def _handle_message(event: dict[str, Any], db: AsyncSession) -> None:
     from app.routers import sessions as sessions_router
 
     try:
-        await sessions_router._ensure_session_history(session, char.name)
-        backend = await sessions_router._resolve_backend(session.backend_id, db)
-        turn_request = sessions_router.TurnRequest(
-            session_id=session.id,
+        reply_text, usage, meta, _ = await sessions_router.execute_session_turn(
+            session=session,
+            char=char,
             content=text,
-            character=sessions_router._character_context(char),
-            user_name=session.user_name or "用户",
-            msg_type="ic",
+            db=db,
+            backend_id=session.backend_id,
+            user_id=sender,
+            completion_fn=chat_completion,
+            usage_recorder=record_usage,
         )
-
-        async def load_domain_context(records):
-            return await sessions_router._prepare_domain_context(
-                session=session,
-                char=char,
-                content=text,
-                msg_type="ic",
-                db=db,
-                records=records,
-            )
-
-        async def complete(messages):
-            return await chat_completion(
-                provider=backend["provider"],
-                api_key=backend["api_key"],
-                model=backend["model"],
-                base_url=backend["base_url"],
-                messages=messages,
-                params=dict(backend["params"]),
-            )
-
-        service = ChatService(
-            memory_service.md_store,
-            sessions_router._managed_memory_manager(),
-            completion=complete,
-            domain_context_loader=load_domain_context,
-        )
-        turn = await service.send(turn_request)
     except ContextBudgetExceeded:
         await feishu_client.send_text_message(
             chat_id, "对话上下文过长，请缩短当前输入后重试。"
@@ -179,28 +161,51 @@ async def _handle_message(event: dict[str, Any], db: AsyncSession) -> None:
         await feishu_client.send_text_message(chat_id, "生成失败，请稍后重试。")
         return
 
-    try:
-        await record_usage(
-            session_id=session.id,
-            user_id=sender,
-            character_name=char.name,
-            model=backend["model"],
-            usage=turn.usage,
-        )
-    except Exception:
-        logger.exception("Failed to record Feishu token usage for session %s", session.id)
-
-    p_tok = turn.usage.get("prompt_tokens", 0)
-    c_tok = turn.usage.get("completion_tokens", 0)
-    t_tok = turn.usage.get("total_tokens", 0)
+    p_tok = int((usage or {}).get("prompt_tokens", 0) or 0)
+    c_tok = int((usage or {}).get("completion_tokens", 0) or 0)
+    t_tok = int((usage or {}).get("total_tokens", 0) or 0)
     usage_footer = (
         f"\n\n---\n💡 Token: {t_tok:,} "
         f"(输入 {p_tok:,} / 输出 {c_tok:,})"
     )
-    card = feishu_client.build_character_reply_card(
-        char.name, turn.content + usage_footer
-    )
+
+    if meta:
+        card = feishu_card_builder.build_reply_card(
+            char.name,
+            reply_text + usage_footer,
+            action_suggestions=meta.get("action_suggestions"),
+            dice_result=meta.get("dice_result"),
+            scene_mode=meta.get("scene_mode"),
+            writer_role=meta.get("writer_role"),
+            escalated_to_nsfw=bool(meta.get("escalated_to_nsfw")),
+        )
+    else:
+        card = feishu_client.build_character_reply_card(
+            char.name, reply_text + usage_footer
+        )
     await feishu_client.send_interactive_card(chat_id, card)
+
+
+async def _handle_message(event: dict[str, Any], db: AsyncSession) -> None:
+    message = event.get("message", {})
+    chat_id = message.get("chat_id", "")
+    sender = event.get("sender", {}).get("sender_id", {}).get("open_id", "")
+    if message.get("message_type", "") != "text":
+        return
+
+    content_json = message.get("content", "{}")
+    try:
+        text = json.loads(content_json).get("text", "").strip()
+    except json.JSONDecodeError:
+        text = content_json.strip()
+    if not text:
+        return
+    if text.startswith("/"):
+        await _handle_command(text, chat_id, sender, db)
+        return
+
+    await _process_chat_turn(chat_id, sender, text, db)
+
 
 # ── Slash commands ───────────────────────────────────────────────────────────
 
@@ -276,8 +281,12 @@ async def _handle_command(
             )
             name = char.name if char else "Unknown"
             msg_count = len(records)
+            branch = getattr(session, "current_branch", None) or "main"
+            scene_mode = getattr(session, "scene_mode", None) or "auto"
             await feishu_client.send_text_message(
-                chat_id, f"Character: {name}\nMessages: {msg_count}\nStatus: {session.status}"
+                chat_id,
+                f"Character: {name}\nMessages: {msg_count}\nStatus: {session.status}\n"
+                f"Branch: {branch} | Mode: {scene_mode}",
             )
         else:
             await feishu_client.send_text_message(chat_id, "No active session.")
@@ -316,19 +325,100 @@ async def _handle_command(
 
         await feishu_client.send_text_message(chat_id, "\n".join(lines))
 
+    elif cmd in _SESSION_FORWARDED_COMMANDS:
+        result = await db.execute(
+            select(Session).where(
+                Session.feishu_chat_id == chat_id, Session.status == "active"
+            )
+        )
+        session = result.scalar_one_or_none()
+        if not session:
+            await feishu_client.send_text_message(
+                chat_id, "No active session. Use /switch to select a character first."
+            )
+            return
+
+        char = await db.get(Character, session.character_id)
+        if not char:
+            await feishu_client.send_text_message(chat_id, "Character not found.")
+            return
+
+        if cmd == "/hud" and isinstance(db, AsyncSession):
+            from app.routers import v3 as v3_router
+
+            try:
+                hud = await v3_router.get_session_hud(session.id, branch=None, db=db)
+                card = feishu_card_builder.build_hud_card(hud, char_name=char.name)
+                await feishu_client.send_interactive_card(chat_id, card)
+                return
+            except Exception:
+                logger.warning("HUD card build failed; falling back to text /hud", exc_info=True)
+
+        from app.routers import sessions as sessions_router
+
+        try:
+            session_out = await sessions_router._run_command(
+                text,
+                session,
+                session.id,
+                char,
+                session.backend_id,
+                db,
+            )
+        except HTTPException as exc:
+            await feishu_client.send_text_message(chat_id, f"❌ {exc.detail}")
+            return
+        except Exception as exc:
+            logger.warning("Feishu forwarded command %s failed (%s)", cmd, type(exc).__name__)
+            await feishu_client.send_text_message(chat_id, f"❌ 命令执行失败: {exc}")
+            return
+
+        if session_out.messages and session_out.messages[-1].role == "assistant":
+            await feishu_client.send_text_message(
+                chat_id, session_out.messages[-1].content
+            )
+        else:
+            await feishu_client.send_text_message(chat_id, "命令已执行。")
+
     else:
         await feishu_client.send_text_message(
-            chat_id, "Available commands: /reset, /switch, /info, /stats"
+            chat_id,
+            "Available commands: /reset, /switch, /info, /stats, /hud, /mode, "
+            "/director, /save, /load, /branch, /research, /roles, /undo, /retry",
         )
 
 
-# ── Card action (character selection) ────────────────────────────────────────
+# ── Card action (character selection & V3 action suggestions) ────────────────
 
 async def _handle_card_action(body: dict[str, Any], db: AsyncSession) -> None:
     action = body.get("action", {})
-    action_value = action.get("value", {})
-    option = action.get("option")
+    action_value = action.get("value") or {}
+    if isinstance(action_value, str):
+        try:
+            action_value = json.loads(action_value)
+        except json.JSONDecodeError:
+            action_value = {}
 
+    open_chat_id = (
+        body.get("open_chat_id")
+        or body.get("context", {}).get("open_chat_id")
+        or ""
+    )
+    sender = (
+        body.get("open_id")
+        or body.get("operator", {}).get("open_id")
+        or ""
+    )
+
+    if isinstance(action_value, dict) and action_value.get("action") == "suggest_action":
+        suggested_text = str(
+            action_value.get("text") or action_value.get("action_text") or ""
+        ).strip()
+        if open_chat_id and suggested_text:
+            await _process_chat_turn(open_chat_id, sender, suggested_text, db)
+        return
+
+    option = action.get("option")
     if not option:
         return
 
@@ -338,8 +428,6 @@ async def _handle_card_action(body: dict[str, Any], db: AsyncSession) -> None:
     except (ValueError, TypeError):
         return
 
-    # Figure out which chat this came from
-    open_chat_id = body.get("open_chat_id", "")
     if not open_chat_id:
         return
 
