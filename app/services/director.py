@@ -37,6 +37,21 @@ _EXPLICIT_HINTS = (
     "欢爱",
     "口交",
     "舔弄",
+    "操一遍",
+    "被操",
+    "操她",
+    "操她们",
+    "干她",
+    "几把",
+    "鸡巴",
+    "肉棒",
+    "阴道",
+    "阴蒂",
+    "乳头",
+    "潮吹",
+    "内射",
+    "3p",
+    "群p",
     "nsfw",
     "explicit",
     "have sex",
@@ -124,7 +139,7 @@ _DIRECTOR_SYSTEM_PROMPT = """你是长篇互动故事的【导演大脑（Direct
 1. 严格输出单个合法 JSON 对象，不要输出任何额外解释、寒暄或 Markdown 围栏之外的文字。
 2. 严禁虚构不在场角色直接发言；若需新角色出场，必须写入 entrances 并给出合理入场动作。
 3. 严禁泄露任何对在场角色属于未知的秘密，必须将相关保密要求写入 must_not_leak。
-4. 若本回合属于亲密/暧昧场景（scene_mode="intimate" 或 content_rating 为 suggestive/explicit），beats 只写高层次情感与节奏推进（SFW 概要），不要写露骨描写，具体文风和细节交给 Writer。
+4. 若本回合属于亲密/暧昧场景（scene_mode="intimate" 或 content_rating 为 suggestive/explicit），你必须尊重玩家推进亲密戏的意图，在所有角色均为成年且双方自愿投入的虚构前提下，用 SFW 高层次语言规划情感升温、肢体拉近与节奏推进节拍，严禁替玩家取消场景或塞入“先开会/改谈工作/拒绝身体接触”之类的说教改写。
 5. 保持时间线、空间位置、物品/货币数量与人物关系一致；beats 控制在 3-6 条具体可执行的叙事节拍。
 6. action_suggestions 提供最多 3 条有意思的下一步玩家行动建议，每条为 {"label": "短标题", "action": "具体行动"}。
 7. 仅当行动存在显著不确定性或高风险博弈时填写 dice_check，否则设为 null。
@@ -205,51 +220,186 @@ def _sanitize_user_intent_for_director(user_message: str) -> str:
     cleaned = (user_message or "").strip()
     if rating == "explicit":
         return (
-            "[玩家意图已脱敏为 SFW 概要] 玩家发起了高亲密度互动请求，"
-            "希望推进双方的亲密情感与私人互动；请按 intimate/explicit 规划高层次情感节拍与后续剧情衔接。"
+            "[玩家意图已脱敏为 SFW 概要] 玩家在完全自愿的成年虚构角色扮演语境下发起了高亲密度互动请求，"
+            "希望顺利推进主角与目标成年角色之间的热烈亲密互动；请按 scene_mode=intimate、content_rating=explicit "
+            "规划高层次氛围、入场与情绪升温节拍及后续剧情衔接，不要阻断或改写成工作会议。"
         )
     if len(cleaned) > 1200:
         return cleaned[:1200] + "…"
     return cleaned
 
 
-def _compact_world_snapshot_for_director(world_snapshot: dict[str, Any]) -> dict[str, Any]:
-    """Strip any non-SFW/intimate notes from snapshot before sending to Director."""
+def _compact_entity_for_director(item: Any, *, full: bool = True) -> Any:
+    if not isinstance(item, dict):
+        return item
+    out: dict[str, Any] = {
+        "id": item.get("id"),
+        "canonical_name": item.get("canonical_name") or item.get("name"),
+        "tier": item.get("tier"),
+    }
+    aliases = item.get("aliases")
+    if isinstance(aliases, list) and aliases:
+        out["aliases"] = aliases[:4]
+    sc = item.get("static_card") if isinstance(item.get("static_card"), dict) else {}
+    ds = item.get("dynamic_state") if isinstance(item.get("dynamic_state"), dict) else {}
+    if full:
+        identity = str(sc.get("identity") or "").strip()
+        personality = str(sc.get("personality") or "").strip()
+        if identity:
+            out["identity"] = identity[:180]
+        if personality:
+            out["personality"] = personality[:140]
+        dyn_compact = {
+            k: str(ds[k])[:100]
+            for k in ("location", "outfit", "mood", "physical_state", "current_goal")
+            if ds.get(k)
+        }
+        if dyn_compact:
+            out["dynamic_state"] = dyn_compact
+    else:
+        if ds.get("location"):
+            out["location"] = str(ds["location"])[:60]
+        if ds.get("offscreen_move"):
+            out["offscreen_move"] = str(ds["offscreen_move"])[:100]
+        elif sc.get("identity"):
+            out["identity"] = str(sc["identity"])[:80]
+    return out
+
+
+def _compact_world_snapshot_for_director(
+    world_snapshot: dict[str, Any],
+    *,
+    user_message: str = "",
+) -> dict[str, Any]:
+    """Build a bounded, strictly SFW snapshot (~5k-10k chars) for Director planning."""
     snapshot = dict(world_snapshot or {})
     sanitized: dict[str, Any] = {}
-    for key in (
+    for scalar_key in (
         "turn_number",
         "in_game_time",
         "location",
         "scene_mode",
         "pacing_phase",
         "stagnation_count",
-        "present_entities",
-        "active_arcs",
-        "relationships",
-        "secret_guards",
-        "inventory",
-        "offscreen_entities",
-        "overall_summary",
+        "tension_level",
     ):
-        if key in snapshot:
-            value = snapshot[key]
-            if key == "present_entities" and isinstance(value, list):
-                cleaned_entities: list[Any] = []
-                for item in value:
-                    if isinstance(item, dict):
-                        cleaned_entities.append(
-                            {
-                                field_name: field_val
-                                for field_name, field_val in item.items()
-                                if field_name != "intimate_note"
-                            }
-                        )
-                    else:
-                        cleaned_entities.append(item)
-                sanitized[key] = cleaned_entities
-            else:
-                sanitized[key] = value
+        if scalar_key in snapshot:
+            sanitized[scalar_key] = snapshot[scalar_key]
+
+    present_raw = snapshot.get("present_entities") or []
+    present_ids: set[int] = set()
+    present_names: set[str] = set()
+    present_compact: list[Any] = []
+    if isinstance(present_raw, list):
+        for item in present_raw[:12]:
+            if isinstance(item, dict):
+                if item.get("id") is not None:
+                    try:
+                        present_ids.add(int(item["id"]))
+                    except (TypeError, ValueError):
+                        pass
+                nm = str(item.get("canonical_name") or item.get("name") or "").strip()
+                if nm:
+                    present_names.add(nm)
+            present_compact.append(_compact_entity_for_director(item, full=True))
+    sanitized["present_entities"] = present_compact
+
+    offscreen_raw = snapshot.get("offscreen_entities") or []
+    if isinstance(offscreen_raw, list) and offscreen_raw:
+        mentioned_off: list[Any] = []
+        major_off: list[Any] = []
+        msg_lower = (user_message or "").casefold()
+        for item in offscreen_raw:
+            if not isinstance(item, dict):
+                continue
+            nm = str(item.get("canonical_name") or item.get("name") or "").strip()
+            aliases = item.get("aliases") if isinstance(item.get("aliases"), list) else []
+            is_mentioned = bool(
+                msg_lower
+                and (
+                    (nm and nm.casefold() in msg_lower)
+                    or any(isinstance(a, str) and len(a) >= 2 and a.casefold() in msg_lower for a in aliases)
+                )
+            )
+            if is_mentioned:
+                mentioned_off.append(_compact_entity_for_director(item, full=True))
+            elif str(item.get("tier") or "").lower() == "major" and len(major_off) < 10:
+                major_off.append(_compact_entity_for_director(item, full=False))
+        sanitized["offscreen_entities"] = (mentioned_off + major_off)[:12]
+
+    rels_raw = snapshot.get("relationships") or []
+    if isinstance(rels_raw, list) and rels_raw:
+        mentioned_names = set(present_names)
+        for item in sanitized.get("offscreen_entities", []):
+            if isinstance(item, dict) and item.get("canonical_name"):
+                mentioned_names.add(str(item["canonical_name"]))
+        selected_rels: list[Any] = []
+        for rel in rels_raw:
+            if not isinstance(rel, dict):
+                continue
+            src = str(rel.get("source_name") or rel.get("source") or "")
+            tgt = str(rel.get("target_name") or rel.get("target") or "")
+            src_id = rel.get("source_entity_id")
+            tgt_id = rel.get("target_entity_id")
+            is_relevant = (
+                src in mentioned_names
+                or tgt in mentioned_names
+                or (src_id is not None and int(src_id) in present_ids)
+                or (tgt_id is not None and int(tgt_id) in present_ids)
+            )
+            if not is_relevant:
+                continue
+            selected_rels.append(
+                {
+                    "source": src or src_id,
+                    "target": tgt or tgt_id,
+                    "relation_type": rel.get("relation_type"),
+                    "affection": rel.get("affection"),
+                    "trust": rel.get("trust"),
+                    "tension": rel.get("tension"),
+                    "stance": str(rel.get("stance_summary") or rel.get("stance") or "")[:120],
+                }
+            )
+            if len(selected_rels) >= 15:
+                break
+        sanitized["relationships"] = selected_rels
+
+    arcs_raw = snapshot.get("active_arcs") or []
+    if isinstance(arcs_raw, list):
+        sanitized["active_arcs"] = [
+            {
+                "title": str(a.get("title") or "")[:80],
+                "type": a.get("arc_type"),
+                "stage": str(a.get("current_stage") or "")[:50],
+                "objective": str(a.get("objective") or "")[:160],
+            }
+            if isinstance(a, dict)
+            else a
+            for a in arcs_raw[:8]
+        ]
+
+    secrets_raw = snapshot.get("secret_guards") or []
+    if isinstance(secrets_raw, list):
+        sanitized["secret_guards"] = secrets_raw[:12]
+
+    inv_raw = snapshot.get("inventory") or []
+    if isinstance(inv_raw, list):
+        sanitized["inventory"] = [
+            {
+                "name": i.get("name"),
+                "quantity": i.get("quantity"),
+                "unit": i.get("unit"),
+                "description": str(i.get("description") or "")[:100],
+            }
+            if isinstance(i, dict)
+            else i
+            for i in inv_raw[:12]
+        ]
+
+    summary = str(snapshot.get("overall_summary") or snapshot.get("overall_summary_sfw") or "").strip()
+    if summary:
+        sanitized["overall_summary"] = summary[:1600] + ("…" if len(summary) > 1600 else "")
+
     return sanitized
 
 
@@ -262,7 +412,7 @@ def build_director_messages(
     pacing_stagnation_turns: int = 3,
 ) -> list[dict[str, str]]:
     """Build compact, strictly SFW prompt messages for the Director brain."""
-    compact_snapshot = _compact_world_snapshot_for_director(world_snapshot)
+    compact_snapshot = _compact_world_snapshot_for_director(world_snapshot, user_message=user_message)
     stagnation_count = int(compact_snapshot.get("stagnation_count") or 0)
     hinted_mode, hinted_rating = classify_user_intent_rating(
         user_message, forced_mode=forced_mode

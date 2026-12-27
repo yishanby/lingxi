@@ -403,15 +403,31 @@ class V3TaskManager:
         roles: RoleBackends,
     ) -> int:
         """Process up to archivist_batch_size pending turns in chronological order."""
-        all_turns = (
+        # Skip historical migrated/rebuilt turns at or before any labeled baseline checkpoint
+        # (e.g. 'canonical-rebuild-v3' or 'migrated-v2') so Archivist only processes live new turns!
+        baseline_turn = (
             await db.execute(
-                select(StoryTurn)
+                select(WorldStateSnapshot.turn_number)
                 .where(
-                    StoryTurn.session_id == session_id,
-                    StoryTurn.branch == branch,
+                    WorldStateSnapshot.session_id == session_id,
+                    WorldStateSnapshot.branch == branch,
+                    WorldStateSnapshot.label.in_(("canonical-rebuild-v3", "migrated-v2")),
                 )
-                .order_by(StoryTurn.turn_number.asc())
+                .order_by(WorldStateSnapshot.turn_number.desc())
+                .limit(1)
             )
+        ).scalar_one_or_none()
+
+        query = select(StoryTurn).where(
+            StoryTurn.session_id == session_id,
+            StoryTurn.branch == branch,
+            StoryTurn.msg_type == "ic",
+        )
+        if baseline_turn is not None:
+            query = query.where(StoryTurn.turn_number > int(baseline_turn))
+
+        all_turns = (
+            await db.execute(query.order_by(StoryTurn.turn_number.asc()))
         ).scalars().all()
 
         pending_turns = [

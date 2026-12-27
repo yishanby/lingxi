@@ -936,8 +936,16 @@ class TurnOrchestrator:
         ]
         director_notes = [note for note in director_notes if note]
 
+        hinted_scene, hinted_rating = classify_user_intent_rating(
+            user_message, forced_mode=forced_mode
+        )
+        bypass_director_for_explicit = bool(
+            hinted_rating == "explicit"
+            and (forced_mode in ("auto", "intimate"))
+        )
         should_call_director = bool(
             director_backend
+            and not bypass_director_for_explicit
             and (settings.dual_model_enabled or settings.v3_engine_enabled)
         )
         if should_call_director and director_backend is not None:
@@ -999,15 +1007,26 @@ class TurnOrchestrator:
             if raw_pacing in {"calm", "rising", "climax", "aftermath"}
             else "rising"
         )
+        explicit_beats = [
+            "延续当前地点与既有角色关系，在所有成年角色主动、热情、完全自愿投入的前提下顺畅推进亲密互动。",
+            "充分展开直白细腻的性爱过程与感官细节（肌肤触感、衣饰褪去、体位与动作节奏、呼吸喘息、生理反应与高潮体验），绝不拉灯省略或草草概括。",
+            "刻画角色各自独特的性格反差与情绪流动，在亲密互动告一段落后自然衔接余韵与主线线索。",
+        ]
         fallback_plan = TurnPlan(
             scene_mode=scene_mode,
             content_rating=content_rating,
-            pacing_phase=pacing_phase,  # type: ignore[arg-type]
+            pacing_phase="climax" if content_rating == "explicit" else pacing_phase,  # type: ignore[arg-type]
             active_speakers=[
                 str(entity.get("canonical_name"))
                 for entity in (world_snapshot.get("present_entities") or [])
                 if isinstance(entity, Mapping) and entity.get("canonical_name")
             ],
+            beats=explicit_beats if content_rating == "explicit" else ["承接当前场景并回应玩家的最新行动。"],
+            writer_tone_notes=(
+                "所有参与角色均为明确成年且主动自愿投入的虚构角色；重点加强直白细腻的性细节、动作节奏与感官层次描写，严禁拉灯省略、说教或机械状态栏。"
+                if content_rating == "explicit"
+                else ""
+            ),
         )
         guarded_fallback = validate_and_guard_plan(
             fallback_plan,

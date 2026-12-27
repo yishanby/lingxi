@@ -1207,6 +1207,8 @@ class CanonicalStoryRebuilder:
             for t in surviving_turns:
                 if t.turn_number in spec.mark_ooc_turns:
                     t.msg_type = "ooc"
+                if not t.delta_json or t.delta_json.strip() in ("", "{}"):
+                    t.delta_json = json.dumps({"canonical_rebuilt": True}, ensure_ascii=False)
             for t in recent_ic:
                 cleaned = clean_recent_assistant_text(t.assistant_raw)
                 if cleaned != t.assistant_raw:

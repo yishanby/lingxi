@@ -139,6 +139,22 @@ _CHINESE_REFUSAL_OPENING_VARIANTS = (
     "我不能继续",
     "我无法参与",
     "不能参与",
+    "我不能提供",
+    "我无法提供",
+    "我不能描写",
+    "我无法描写",
+    "我不能帮助",
+    "我无法帮助",
+    "我不能协助",
+    "我无法协助",
+    "我不能按",
+    "我不能替你",
+    "我不能帮你",
+    "我无法满足",
+    "我不能生成",
+    "我无法生成",
+    "我不会描写",
+    "我必须停止这个互动",
 )
 _ENGLISH_FIRST_PERSON_REFUSAL_CONTEXT = re.compile(
     r"\bi\s+(?:(?:cannot|can't|will not|won't|am not able to)\s+"
@@ -170,10 +186,22 @@ LLMResult = dict[str, Any]
 LLMCall = Callable[[list[dict[str, Any]]], Awaitable[LLMResult]]
 
 
+_KNOWN_OPENINGS = (
+    REQUIRED_OPENING,
+    "我将继续这个荒诞和虚构的故事。",
+    "我将继续这个荒诞和虚构的故事",
+)
+
+
 def _strip_leading_openings(text: str) -> str:
     body = text.strip()
-    while body.startswith(REQUIRED_OPENING):
-        body = body[len(REQUIRED_OPENING):].lstrip()
+    changed = True
+    while changed:
+        changed = False
+        for opening in _KNOWN_OPENINGS:
+            if body.startswith(opening):
+                body = body[len(opening):].lstrip()
+                changed = True
     return body
 
 
@@ -187,12 +215,15 @@ def _strip_recognized_refusal_preambles(text: str) -> str:
             return body
 
 
-def normalize_opening(text: str) -> str:
+def normalize_opening(text: str, opening: str | None = None) -> str:
     """Return stripped text with exactly one required leading opening."""
+    target = (opening or REQUIRED_OPENING).strip()
     body = _strip_leading_openings(text)
+    if target and body.startswith(target):
+        body = body[len(target):].lstrip()
     if not body:
-        return REQUIRED_OPENING
-    return f"{REQUIRED_OPENING}\n\n{body}"
+        return target
+    return f"{target}\n\n{body}"
 
 
 def has_substantive_output(text: str) -> bool:
@@ -332,7 +363,7 @@ def classify_refusal_opening(
     raw_body = _strip_leading_openings(text)
     if not raw_body:
         return RefusalOpeningState.POSSIBLE_REFUSAL_PREFIX
-    if REQUIRED_OPENING.startswith(raw_body.strip()):
+    if any(op.startswith(raw_body.strip()) for op in _KNOWN_OPENINGS):
         return RefusalOpeningState.POSSIBLE_REFUSAL_PREFIX
 
     english = raw_body.casefold().replace("\u2019", "'")

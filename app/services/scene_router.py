@@ -298,10 +298,12 @@ def _sum_usage(first: dict[str, int], second: dict[str, int]) -> dict[str, int]:
 
 def _normalize_output(text: str, profile: PromptProfile) -> str:
     stripped = (text or "").strip()
+    effective_opening = profile.opening_text or REQUIRED_OPENING
     if profile.require_opening:
-        return normalize_opening(stripped)
-    while stripped.startswith(REQUIRED_OPENING):
-        stripped = stripped[len(REQUIRED_OPENING) :].lstrip()
+        return normalize_opening(stripped, opening=effective_opening)
+    for op in (effective_opening, REQUIRED_OPENING, "我将继续这个荒诞和虚构的故事。", "我将继续这个荒诞和虚构的故事"):
+        while op and stripped.startswith(op):
+            stripped = stripped[len(op) :].lstrip()
     return stripped
 
 
@@ -319,8 +321,10 @@ def _opening_guard_ready(buffer: str, profile: PromptProfile) -> bool:
         return True
     substantive = buffer.lstrip()
     if profile.require_opening:
-        while substantive.startswith(REQUIRED_OPENING):
-            substantive = substantive[len(REQUIRED_OPENING) :].lstrip()
+        effective_opening = profile.opening_text or REQUIRED_OPENING
+        for op in (effective_opening, REQUIRED_OPENING, "我将继续这个荒诞和虚构的故事。", "我将继续这个荒诞和虚构的故事"):
+            while op and substantive.startswith(op):
+                substantive = substantive[len(op) :].lstrip()
     return _PARAGRAPH_BOUNDARY.search(substantive) is not None
 
 

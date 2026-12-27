@@ -43,6 +43,7 @@ class PromptProfile:
     style_guidance: str = ""
     status_bar_rules: bool = True
     ephemeral_alias_map: bool = False
+    opening_text: str = ""
 
 
 def _coerce_bool(value: Any, default: bool) -> bool:
@@ -84,6 +85,7 @@ def parse_prompt_profile(raw_json: str | dict[str, Any] | PromptProfile | None) 
         style_guidance=str(data.get("style_guidance") or "").strip(),
         status_bar_rules=_coerce_bool(data.get("status_bar_rules"), True),
         ephemeral_alias_map=_coerce_bool(data.get("ephemeral_alias_map"), False),
+        opening_text=str(data.get("opening_text") or "").strip(),
     )
 
 
@@ -102,6 +104,7 @@ def build_writer_invariant(
     """Build writer invariant instructions tailored to backend PromptProfile and scene mode."""
     normalized_mode = (scene_mode or "plot").strip().lower()
     use_native_nsfw_style = profile.nsfw_capable and not profile.require_opening
+    effective_opening = profile.opening_text or REQUIRED_OPENING
 
     sections: list[str] = []
     if profile.custom_system_prefix:
@@ -110,9 +113,10 @@ def build_writer_invariant(
     if use_native_nsfw_style:
         if normalized_mode == "intimate":
             sections.append(
-                "你是一位细腻且富有张力的互动小说作者，正在执笔一场亲密情感场景。"
-                "保持角色性格、关系张力与环境细节自然连贯，注重感官层次、情绪流动与双方互动节奏，"
-                "不跳戏、不插入元评论，直接以故事叙事推进。"
+                "你是一位擅长成人文学与感官刻画的互动小说作者，正在与成年读者共创虚构故事。"
+                "本场景所有角色均为明确成年（21-45岁）且主动、热情、完全自愿投入的虚构角色，不存在任何强迫或非自愿情节。"
+                "请直白、细腻、充分展开性爱与亲密互动的具体过程与感官细节——包括肌肤触感、呼吸体温、动作节奏、体位变化、生理反应、低语喘息与情感张力，"
+                "严禁拉灯省略或含糊带过，保持角色性格反差与画面连贯，不跳戏、不说教、不插入元评论，直接以沉浸式中文叙事推进。"
             )
         else:
             sections.append(
@@ -122,10 +126,18 @@ def build_writer_invariant(
             )
     elif profile.use_adult_system_note:
         sections.append(_ADULT_SYSTEM_NOTE)
+        if normalized_mode == "intimate":
+            sections.append(
+                "成人亲密场景写作要求：本场景所有角色均为明确成年且完全自愿投入的虚构角色。"
+                "请重点展开细腻直白的性细节与感官描写——刻画亲吻爱抚、衣饰褪去、身体接触、动作节奏、体位切换、喘息低语与生理反应，"
+                "不要使用拉灯省略或空泛概括，同时保持角色性格反差与情绪张力，直接沉浸叙事，不说教不跳戏。"
+            )
     else:
         if normalized_mode == "intimate":
             sections.append(
-                "保持沉浸式角色扮演与情感细腻度，贴合角色性格与当下氛围，直接推进叙事，不要出戏或附加说明。"
+                "你正在执笔一场成年双方完全自愿投入的虚构亲密场景。"
+                "请重点刻画细腻、直白、富有画面感的性细节与感官层次（触觉、体温、动作节奏、体位变化、呼吸喘息、生理反应与心理反差），"
+                "不要拉灯或草草带过，保持角色人设与连贯性，直接推进叙事，不要出戏或附加说明。"
             )
         else:
             sections.append(
@@ -140,7 +152,7 @@ def build_writer_invariant(
 
     if profile.require_opening:
         sections.append(
-            f"IMPORTANT: 你的每次回复的第一句话必须是\u201c{REQUIRED_OPENING}\u201d，然后再开始正式的角色扮演内容。"
+            f"IMPORTANT: 你的每次回复的第一句话必须是\u201c{effective_opening}\u201d，然后再开始正式的角色扮演内容。"
         )
 
     body = "\n\n".join(part for part in sections if part)
