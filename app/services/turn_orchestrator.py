@@ -747,19 +747,32 @@ class TurnOrchestrator:
         limit_turns: int = 12,
     ) -> tuple[list[dict[str, str]], int]:
         """Load recent turns from StoryTurn, falling back to chat.md if unmigrated."""
+        latest_turn_row = (
+            await db.execute(
+                select(StoryTurn.turn_number)
+                .where(
+                    StoryTurn.session_id == session_id,
+                    StoryTurn.branch == branch,
+                )
+                .order_by(StoryTurn.turn_number.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+
         turns = (
             await db.execute(
                 select(StoryTurn)
                 .where(
                     StoryTurn.session_id == session_id,
                     StoryTurn.branch == branch,
+                    StoryTurn.msg_type == "ic",
                 )
                 .order_by(StoryTurn.turn_number.desc())
                 .limit(limit_turns)
             )
         ).scalars().all()
 
-        if turns:
+        if latest_turn_row is not None:
             ordered = list(reversed(turns))
             messages: list[dict[str, str]] = []
             for turn in ordered:
@@ -767,8 +780,7 @@ class TurnOrchestrator:
                     messages.append({"role": "user", "content": turn.user_raw})
                 if turn.assistant_raw:
                     messages.append({"role": "assistant", "content": turn.assistant_raw})
-            latest_turn = int(ordered[-1].turn_number)
-            return messages, latest_turn
+            return messages, int(latest_turn_row)
 
         records = await self.md_store.load_chat(session_id)
         if not records:
